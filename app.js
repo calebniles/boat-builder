@@ -4,6 +4,7 @@ import { DEFAULT_DESIGN, normalise } from './engine/defaults.js';
 import { buildPayload, stability } from './engine/build.js';
 import { makeSTL, makeOffsetsCSV, makeJSON, download } from './engine/exporters.js';
 import { structureChecks, METALS } from './engine/structure.js';
+import { linesPlan, frameMolds, sheetToDXF, sheetToSVG, laminateThickness } from './engine/drawings.js';
 
 const $ = (s) => document.querySelector(s);
 const IN = 0.0254, LB = 0.45359237, FT2 = 0.09290304;
@@ -27,6 +28,13 @@ function ftin(m) {
 }
 const esc = (t) => String(t).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
 const fmtLen = (m) => units === 'imperial' ? ftin(m) : `${m.toFixed(3)} m`;
+const fmtLenU = (m, u) => {
+  if (u === 'metric') return Math.abs(m) < 0.1 ? `${(m * 1000).toFixed(1)} mm` : `${m.toFixed(3)} m`;
+  if (Math.abs(m) >= 0.3) return ftin(m);
+  let e = Math.round(Math.abs(m) / 0.0254 * 16), w = Math.floor(e / 16), n = e % 16, dd = 16;
+  while (n && n % 2 === 0) { n /= 2; dd /= 2; }
+  return `${m < 0 ? '-' : ''}${w || !n ? w : ''}${n ? `${w ? ' ' : ''}${n}/${dd}` : ''}"`;
+};
 const fmtArea = (a) => units === 'imperial' ? `${(a / FT2).toFixed(0)} ft²` : `${a.toFixed(2)} m²`;
 const fmtMass = (kg) => units === 'imperial' ? `${Math.round(kg / LB).toLocaleString()} lb` : `${Math.round(kg).toLocaleString()} kg`;
 function parseInches(s) {
@@ -965,6 +973,90 @@ function renderStrengthResults() {
   $('#sres').innerHTML = `<table><thead><tr><th>Check</th><th>Load</th><th>Peak stress</th><th>Safety factor</th><th>Target</th><th>Status</th></tr></thead><tbody>${rows.join('')}</tbody></table>`;
 }
 
+
+// ------------------------------------------------------------------ drawings & spec sheet (printable page)
+function specSheetHTML() {
+  const d = normalise(design), F = data.float, W = data.weights, b = data.balance, h = d.hull, k = d.keel, r = d.rudder, rg = d.rig;
+  if (!stabCache) stabCache = stability(data);
+  const S = stabCache, C = structureChecks(d, data, S);
+  const lines = sheetToSVG(linesPlan(data, { sails: false, rig: false }), 1000, 560).svg;
+  const sail = sheetToSVG(linesPlan(data, { body: false, plan: false }), 420, 520).svg;
+  const tr = (a, v) => `<tr><td>${a}</td><td>${v}</td></tr>`;
+  const both = (m) => `${fmtLenU(m, 'imperial')} <span class="m">${fmtLenU(m, 'metric')}</span>`;
+  const mass = (kg) => `${Math.round(kg / LB).toLocaleString()} lb <span class="m">${Math.round(kg).toLocaleString()} kg</span>`;
+  const area = (m2) => `${Math.round(m2 / FT2).toLocaleString()} ft² <span class="m">${m2.toFixed(1)} m²</span>`;
+  const today = new Date().toLocaleDateString(undefined, { year: 'numeric', month: 'long', day: 'numeric' });
+  const pts = S.points, gmax = Math.max(...pts.map((p) => p.gz)), gmin = Math.min(0, ...pts.map((p) => p.gz));
+  const gx = (deg) => 30 + deg / 180 * 360, gy = (v) => 10 + (gmax * 1.1 - v) / (gmax * 1.1 - gmin * 1.1) * 150;
+  const gz = `<svg viewBox="0 0 400 185" width="100%"><g stroke="#e5e1d8">${[0, 30, 60, 90, 120, 150, 180].map((a) => `<line x1="${gx(a)}" x2="${gx(a)}" y1="10" y2="160"/>`).join('')}</g>
+    <line x1="30" x2="390" y1="${gy(0)}" y2="${gy(0)}" stroke="#9aa0a6"/>
+    <path d="${pts.map((p, i) => `${i ? 'L' : 'M'}${gx(p.deg).toFixed(1)} ${gy(p.gz).toFixed(1)}`).join('')}" fill="none" stroke="#0f5e8c" stroke-width="2"/>
+    <g font-size="9" fill="#555">${[0, 30, 60, 90, 120, 150, 180].map((a) => `<text x="${gx(a)}" y="175" text-anchor="middle">${a}°</text>`).join('')}
+    <text x="26" y="${gy(0) + 3}" text-anchor="end">0</text><text x="26" y="${gy(gmax) + 3}" text-anchor="end">${fmtLenU(gmax, units)}</text></g></svg>`;
+  const th = laminateThickness(d.laminate, 'hull', d.structure.materials.carbon.vf), td = laminateThickness(d.laminate, 'deck', d.structure.materials.carbon.vf);
+  const lamRow = (part) => { const p = d.laminate[part]; return `${fmtLenU(p.outer_mm / 1000, 'imperial')} mahogany · ${p.carbon_plies} × ${p.carbon_gsm} g/m² carbon · ${fmtLenU(p.inner_mm / 1000, 'imperial')} cedar`; };
+  const fosRow = (name, f, t) => `<tr><td>${name}</td><td>${f == null ? 'loads only' : (f >= 100 ? '>100' : f.toFixed(2))}</td><td>${t}</td><td>${f == null ? '—' : f >= t ? 'OK' : '<b class="bad">below target</b>'}</td></tr>`;
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${esc(d.name || 'Design')}: drawings and specifications</title>
+<style>
+  @page { size: letter landscape; margin: 0.4in; }
+  body { font: 11px/1.35 -apple-system, Helvetica, sans-serif; color: #1d232b; margin: 0; background: #f4f1ea; }
+  .page { background: #fff; width: 10.2in; min-height: 7.6in; margin: 16px auto; padding: 0.3in; box-sizing: border-box; page-break-after: always; position: relative; }
+  .page:last-child { page-break-after: auto; }
+  h1 { font-size: 18px; margin: 0; } h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: #555; margin: 10px 0 4px; border-bottom: 1px solid #ddd; padding-bottom: 2px; }
+  .tb { display: flex; justify-content: space-between; align-items: baseline; border-bottom: 2px solid #1d232b; padding-bottom: 4px; margin-bottom: 6px; }
+  .tb .r { color: #555; text-align: right; }
+  table { border-collapse: collapse; width: 100%; } td, th { padding: 1.5px 4px; border-bottom: 1px solid #eee; text-align: left; vertical-align: top; }
+  td:not(:first-child), th:not(:first-child) { text-align: right; white-space: nowrap; } th { color: #555; font-weight: 600; }
+  .m { color: #777; margin-left: 4px; font-size: 10px; } .grid { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 0 18px; }
+  .two { display: grid; grid-template-columns: 420px 1fr; gap: 18px; } .bad { color: #a3361c; }
+  .note { color: #666; font-size: 9.5px; margin-top: 8px; }
+  .bar { text-align: center; padding: 10px; } .bar button { font: inherit; font-size: 13px; padding: 6px 16px; }
+  @media print { body { background: #fff; } .page { margin: 0; width: auto; min-height: 0; padding: 0; } .bar { display: none; } }
+</style></head><body>
+<div class="bar"><button onclick="print()">Print or save as PDF</button></div>
+<div class="page">
+  <div class="tb"><div><h1>${esc(d.name || 'Design')}</h1>Lines plan</div><div class="r">LOA ${both(h.loa)} · Beam ${both(h.beam)}<br>${today} · Boat Builder</div></div>
+  ${lines}
+  <div class="note">Profile with buttocks (dashed), stations and the floating waterline at the estimated sailing weight (blue dashed). Plan: deck edge and waterlines every 100 mm. Body plan: aft frames left, forward frames right. Not to scale on paper: use the DXF for full-size work.</div>
+</div>
+<div class="page">
+  <div class="tb"><div><h1>${esc(d.name || 'Design')}</h1>Sail plan and principal particulars</div><div class="r">${today}</div></div>
+  <div class="two"><div>${sail}</div><div class="grid" style="grid-template-columns:1fr 1fr">
+    <div><h2>Hull</h2><table>
+      ${tr('Length overall', both(h.loa))}${tr('Waterline length (sailing)', both(F.lwl || 0))}${tr('Beam (deck)', both(h.beam))}${tr('Beam at waterline', both(F.bwl || 0))}
+      ${tr('Draft', both(F.draft))}${tr('Lowest freeboard', both(F.freeboard_min))}${tr('Wetted surface (canoe)', area(F.wetted || 0))}${tr('Prismatic coefficient', (F.cp || 0).toFixed(3))}
+      ${tr('Displacement / length', (F.disp_len || 0).toFixed(0))}</table>
+    <h2>Weights</h2><table>${tr('Light ship', mass(W.light))}${tr(d.weights.condition === 'sailing' ? `Sailing, ${d.weights.crew.count} crew` : 'As loaded', mass(W.total))}
+      ${tr('Keel bulb (lead)', mass(k.bulb_mass))}${tr('Ballast ratio (bulb / light ship)', `${(100 * k.bulb_mass / W.light).toFixed(0)}%`)}${tr('LCG from transom', both(W.lcg))}${tr('VCG above DWL', both(W.vcg))}</table></div>
+    <div><h2>Rig and sails</h2><table>
+      ${tr('I', both(rg.I))}${tr('J', both(rg.J))}${tr('P', both(rg.P))}${tr('E', both(rg.E))}${tr('Mainsail', area(b.sail_main))}${tr('Jib', area(b.sail_jib))}${tr('Total upwind sail area', area(b.sail_total))}
+      ${tr('Sail area / displacement', b.sa_disp.toFixed(1))}${tr('Lead, CE ahead of CLR', `${fmtLenU(b.lead, units)} · ${b.lead_pct.toFixed(1)}% LWL`)}</table>
+    <h2>Appendages</h2><table>
+      ${tr('Keel ¼ chord, from transom', both(k.pos))}${tr('Keel fin chord, root / tip', `${fmtLenU(k.root_chord, units)} / ${fmtLenU(k.tip_chord, units)}`)}
+      ${tr('Bulb length × diameter', `${fmtLenU(k.bulb_length, units)} × ${fmtLenU(k.bulb_dia, units)}`)}${tr('Rudder stock, from transom', both(r.pos))}${tr('Rudder depth below hull', both(r.draft))}</table></div>
+  </div></div>
+</div>
+<div class="page">
+  <div class="tb"><div><h1>${esc(d.name || 'Design')}</h1>Construction, stability and strength</div><div class="r">${today}</div></div>
+  <div class="grid">
+    <div><h2>Laminate (outside to inside)</h2><table>${tr('Hull', lamRow('hull'))}${tr('', `${fmtLenU(th, 'imperial')} total · ${(W.areal.hull.total).toFixed(2)} kg/m²`)}${tr('Deck', lamRow('deck'))}${tr('', `${fmtLenU(td, 'imperial')} total · ${(W.areal.deck.total).toFixed(2)} kg/m²`)}
+      ${tr('Frame spacing', both(d.structure.frame_spacing))}${tr('Framing allowance', `${d.laminate.framing_pct}% of shell`)}</table>
+    <h2>Weight schedule</h2><table><tr><th>Item</th><th>Mass</th><th>From transom</th></tr>${W.rows.map((q) => `<tr><td>${esc(q.name)}</td><td>${Math.round(q.mass / LB).toLocaleString()} lb</td><td>${fmtLenU(q.x, 'imperial')}</td></tr>`).join('')}
+      <tr><td><b>Total</b></td><td><b>${Math.round(W.total / LB).toLocaleString()} lb</b></td><td><b>${fmtLenU(W.lcg, 'imperial')}</b></td></tr></table></div>
+    <div><h2>Stability at ${d.weights.condition === 'sailing' ? 'sailing' : 'light ship'} weight</h2>${gz}<table>
+      ${tr('GM (initial)', both(F.gm_small))}${tr('Maximum righting arm', `${both(S.max_gz)} at ${S.max_deg}°`)}${tr('Angle of vanishing stability', `${S.avs == null ? '—' : S.avs.toFixed(0) + '°'}`)}
+      ${tr('Righting moment at 30°', `${Math.round(S.rm30 / LB / 0.3048).toLocaleString()} ft·lb`)}${tr('Righting moment per degree', `${Math.round(S.rm1 / LB / 0.3048).toLocaleString()} ft·lb`)}</table>
+      <div class="note">Fixed trim, centreline G, deck and cockpit assumed watertight. Not an ISO 12217 assessment.</div></div>
+    <div><h2>Strength checks (design category ${d.structure.category})</h2><table><tr><th>Check</th><th>Safety factor</th><th>Target</th><th></th></tr>
+      ${C.panels.map((p) => fosRow(p.name, p.fos, p.target)).join('')}
+      ${fosRow(C.keel.attach === 'bolted' ? 'Keel bolts' : 'Keel trunk (bearing load ' + Math.round(C.keel.Fbear / 4.44822).toLocaleString() + ' lbf)', C.keel.fos, C.keel.target)}
+      ${fosRow('Rudder stock', C.rudder.fos, C.rudder.target)}${fosRow('Chainplates', C.rig.fos, C.rig.target)}</table>
+      <div class="note">Panel pressures in the form of ISO 12215-5 (sailing mode); pressure loads only. Keel at a 90° knockdown, rudder at full lift at ${d.structure.rudder.speed_kn} knots, chainplates at maximum righting moment × ${d.structure.rig.factor}. Preliminary: have a naval architect or structural engineer review the keel attachment, rudder and rig before building.</div></div>
+  </div>
+</div>
+</body></html>`;
+}
+
 // ------------------------------------------------------------------ data arrival
 let firstView = true;
 function onData() {
@@ -1032,6 +1124,14 @@ document.querySelectorAll('#exportDlg [data-fmt]').forEach((btn) => btn.addEvent
     if (fmt === 'stl') download(makeSTL(data), `${base}.stl`);
     if (fmt === 'csv') download(makeOffsetsCSV(normalise(design)), `${base}_offsets.csv`);
     if (fmt === 'json') download(makeJSON(normalise(design)), `${safeName(design.name)}.json`);
+    if (fmt === 'dxf') download(new Blob([sheetToDXF(linesPlan(data))], { type: 'application/dxf' }), `${base}_lines.dxf`);
+    if (fmt === 'molds') download(new Blob([sheetToDXF(frameMolds(normalise(design), data).sheet)], { type: 'application/dxf' }), `${base}_frame_molds.dxf`);
+    if (fmt === 'sheet') {
+      const w = window.open('', '_blank');
+      const html = specSheetHTML();
+      if (w) { w.document.open(); w.document.write(html); w.document.close(); }
+      else download(new Blob([html], { type: 'text/html' }), `${base}_drawings.html`);
+    }
     if (fmt === 'step') {
       btn.disabled = true; status('Loading the CAD engine (first time only)…');
       const { exportStep } = await import('./engine/step.js');
