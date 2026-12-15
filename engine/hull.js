@@ -226,13 +226,17 @@ export class Hull {
     if (Math.abs(A) < 1e-12) return [0, 0, 0];
     return [Math.abs(A), cy / (6 * A), cz / (6 * A)];
   }
-  hydrostatics(t, C) {
+  // Waterline: z_w(x) = h + th * (x - xr). Defaults give the sketch DWL (z = 0).
+  waterZ(x, wl) { return wl ? wl.h + wl.th * (x - wl.xr) : 0; }
+  hydrostatics(t, C0, wl = null) {
     const x = t.map((v) => v * this.L), n = t.length;
+    const zw = x.map((xi) => this.waterZ(xi, wl));
+    const C = C0.map((c, i) => c.map(([y, z]) => [y, z - zw[i]])); // heights measured from the local waterline
     const A = new Array(n).fill(0), zc = new Array(n).fill(0), ywl = new Array(n).fill(0), girth = new Array(n).fill(0);
     C.forEach((c, i) => {
       const poly = [...c, [0, c[c.length - 1][1]]];
       const [a, , cz] = Hull.areaCentroid(Hull.clipBelow(poly));
-      A[i] = 2 * a; zc[i] = cz;
+      A[i] = 2 * a; zc[i] = cz + zw[i];
       if (c[0][1] <= 0) {
         let k = c.findIndex((p) => p[1] > 0);
         let seg = 0;
@@ -254,7 +258,7 @@ export class Hull {
     const wet = A.map((a, i) => (a > 1e-6 ? i : -1)).filter((i) => i >= 0);
     const ia = Math.max(wet[0] - 1, 0), iff = Math.min(wet[wet.length - 1] + 1, n - 1);
     const xa = x[ia], xf = x[iff], lwl = xf - xa, bwl = 2 * Math.max(...ywl);
-    const T = -Math.min(...t.map((v) => this.keelZ(v))), amax = Math.max(...A);
+    const T = Math.max(...t.map((v, i) => zw[i] - this.keelZ(v))), amax = Math.max(...A);
     const swl = trapz(ywl, x);
     Object.assign(res, {
       lcb: trapz(A.map((a, i) => a * x[i]), x) / V,
@@ -269,7 +273,32 @@ export class Hull {
     res.bm = res.it / V;
     res.km = res.vcb + res.bm;
     res.sac = [x, A];
+    res.wl = wl || { h: 0, th: 0, xr: 0 };
     return res;
+  }
+
+  // Lean volume and longitudinal moment below a waterline (used by the flotation solver).
+  // Allocation-free: area of each half-section below its waterline via a clipped shoelace sum.
+  static volMoment(x, C, h, th, xr) {
+    let V = 0, M = 0, pa = 0;
+    for (let i = 0; i < x.length; i++) {
+      const zw = h + th * (x[i] - xr), c = C[i], n = c.length;
+      let A2 = 0, py = 0, pz = 0, first = true, fy = 0, fz = 0;
+      const emit = (y, z) => { if (first) { fy = y; fz = z; first = false; } else A2 += py * z - y * pz; py = y; pz = z; };
+      // closed polygon: curve points, then (0, sheer) back to the keel
+      for (let k = 0; k <= n; k++) {
+        const a = k < n ? c[k] : [0, c[n - 1][1]];
+        const b = k + 1 < n ? c[k + 1] : (k + 1 === n ? [0, c[n - 1][1]] : c[0]);
+        const za = a[1] - zw, zb = b[1] - zw;
+        if (za <= 0) emit(a[0], za);
+        if ((za <= 0) !== (zb <= 0)) { const f = za / (za - zb); emit(a[0] + f * (b[0] - a[0]), 0); }
+      }
+      if (!first) A2 += py * fz - fy * pz;
+      const area = Math.abs(A2); // = 2 x half-area = full section area
+      if (i) { const dx = x[i] - x[i - 1]; V += (area + pa) * dx / 2; M += (area * x[i] + pa * x[i - 1]) * dx / 2; }
+      pa = area;
+    }
+    return [V, M];
   }
 
   // ---------- 2D fairing lines ----------

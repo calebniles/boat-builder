@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/OrbitControls.js';
 import { DEFAULT_DESIGN, normalise } from './engine/defaults.js';
-import { buildPayload } from './engine/build.js';
+import { buildPayload, stability } from './engine/build.js';
 import { makeSTL, makeOffsetsCSV, makeJSON, download } from './engine/exporters.js';
 
 const $ = (s) => document.querySelector(s);
@@ -290,7 +290,8 @@ function build3D() {
   });
   // water
   const L = design.hull.loa;
-  const wp = new THREE.Mesh(new THREE.PlaneGeometry(L * 2.2, L * 1.4), MAT.water); wp.position.set(L / 2, 0, 0); G.water.add(wp);
+  const F = d.float, wp = new THREE.Mesh(new THREE.PlaneGeometry(L * 2.2, L * 1.4), MAT.water);
+  wp.position.set(F.xr, 0, F.h); wp.rotation.y = -Math.atan(F.th); G.water.add(wp);
   applyToggles();
 }
 function applyToggles() {
@@ -316,26 +317,26 @@ function resize3D() {
 // ------------------------------------------------------------------ readout
 function kv(k, v, warn) { return `<div class="kv${warn ? ' warn' : ''}"><span>${k}</span><span>${v}</span></div>`; }
 function updateReadout() {
-  const h = data.hydro, b = data.balance, k = design.keel;
+  const h = data.hydro, b = data.balance, k = design.keel, F = data.float;
   const lead = b.lead_pct, leadWarn = lead < 3 || lead > 20;
   const bulbErr = Math.abs(b.bulb_mass_from_volume - k.bulb_mass) / k.bulb_mass > 0.1;
+  const sink = F.h + F.th * (design.hull.loa / 2 - F.xr);
+  const trim = F.trim_deg, trimTxt = Math.abs(trim) < 0.05 ? 'level' : `${Math.abs(trim).toFixed(2)}° ${trim > 0 ? 'bow up' : 'bow down'}`;
   $('#readout').innerHTML = `
-    <h4>Floating at the sketch waterline</h4>
-    ${kv('Displacement', fmtMass(h.total_mass || 0))}
-    ${kv('&nbsp;&nbsp;canoe body', fmtMass(h.mass || 0))}
-    ${kv('&nbsp;&nbsp;keel + rudder', fmtMass(h.appendage_volume * 1025))}
-    ${kv('LWL', fmtLen(h.lwl || 0))}
-    ${kv('Beam at waterline', fmtLen(h.bwl || 0))}
-    ${kv('Canoe body draft', fmtLen(h.t_canoe || 0))}
-    ${kv('Draft (keel)', fmtLen(k.draft))}
-    ${kv('Prismatic Cp', (h.cp || 0).toFixed(3))}
-    ${kv('Block Cb', (h.cb || 0).toFixed(3))}
-    ${kv('Wetted surface (canoe)', fmtArea(h.wetted || 0))}
-    ${kv('Waterplane area', fmtArea(h.awp || 0))}
-    ${kv('LCB from transom', fmtLen(h.lcb || 0))}
-    ${kv('LCF from transom', fmtLen(h.lcf || 0))}
-    ${kv('BM (transverse)', fmtLen(h.bm || 0))}
-    ${kv('Disp/length ratio', (h.disp_len || 0).toFixed(0))}
+    <h4>Floating at the estimated weight · ${design.weights.condition === 'sailing' ? 'sailing' : 'light ship'}</h4>
+    ${kv('Weight (see Weights tab)', fmtMass(F.weight))}
+    ${kv(sink >= 0 ? 'Sits deeper than sketch' : 'Sits higher than sketch', fmtLen(Math.abs(sink)))}
+    ${kv('Trim', trimTxt)}
+    ${kv('Lowest freeboard', fmtLen(F.freeboard_min), F.freeboard_min < 0.15)}
+    ${kv('Draft (keel)', fmtLen(F.draft))}
+    ${kv('LWL', fmtLen(F.lwl || 0))}
+    ${kv('Beam at waterline', fmtLen(F.bwl || 0))}
+    ${kv('Prismatic Cp', (F.cp || 0).toFixed(3))}
+    ${kv('Wetted surface (canoe)', fmtArea(F.wetted || 0))}
+    ${kv('LCB = LCG from transom', fmtLen(F.lcb || 0))}
+    ${kv('GM (initial)', fmtLen(F.gm_small || 0))}
+    ${kv('Disp/length ratio', (F.disp_len || 0).toFixed(0))}
+    ${F.converged ? '' : '<div class="warn">Could not find a floating position: the boat may be too heavy for this hull.</div>'}
     <h4>Rig & balance</h4>
     ${kv('Sail area (main + jib)', fmtArea(b.sail_total))}
     ${kv('SA / displacement', b.sa_disp.toFixed(1))}
@@ -345,7 +346,9 @@ function updateReadout() {
     <h4>Keel</h4>
     ${kv('Bulb mass (lead, from shape)', fmtMass(b.bulb_mass_from_volume), bulbErr)}
     ${kv('Bulb mass (spec)', fmtMass(k.bulb_mass))}
-    <div class="muted" style="margin-top:6px">Weight estimate and flotation at the real weight come in step 2.</div>`;
+    <h4>At the sketch waterline</h4>
+    ${kv('Displacement', fmtMass(h.total_mass || 0))}
+    ${kv('LWL', fmtLen(h.lwl || 0))}`;
 }
 
 // ------------------------------------------------------------------ 2D views
@@ -413,7 +416,7 @@ function sectionPts(st) {
   return { stbd: c, port: c.map(([y, z]) => [-y, z]) };
 }
 function draw2D() {
-  if (!data) return;
+  if (!data || tab === 'weights') return;
   const r = cv.getBoundingClientRect();
   ctx.clearRect(0, 0, r.width, r.height);
   ensureFit(tab);
@@ -497,8 +500,10 @@ function projFill(v, part, axisA, axisB, fill) {
 }
 function drawProfile(v) {
   drawSketch(v);
-  const l = data.lines, x = l.x, L = design.hull.loa;
-  hline(v, 0, '#2f7fb5');
+  const l = data.lines, x = l.x, L = design.hull.loa, F = data.float;
+  hline(v, 0, '#9ec2dc', [6, 4]);
+  poly(v, [[-1, F.h + F.th * (-1 - F.xr)], [L + 1, F.h + F.th * (L + 1 - F.xr)]], false, '#2f7fb5', 1.6);
+  label(v, L + 0.3, F.h + F.th * (L + 0.3 - F.xr), 'floating WL', '#2f7fb5', 4, -5);
   const keel = x.map((xi, i) => [xi, l.keel[i]]), sheer = x.map((xi, i) => [xi, l.sheer[i]]), dcl = x.map((xi, i) => [xi, l.deck_cl[i]]);
   poly(v, [...keel, ...dcl.slice().reverse()], true, null, 1, null, 'rgba(140,74,43,0.05)');
   l.buttocks.forEach((b) => poly(v, x.map((xi, i) => b.z[i] == null ? null : [xi, b.z[i]]).filter(Boolean), false, '#b9a48a', 1, [5, 4]));
@@ -700,8 +705,11 @@ function addStation(p) {
 document.querySelectorAll('#tabs button').forEach((b) => b.addEventListener('click', () => {
   document.querySelectorAll('#tabs button').forEach((x) => x.classList.toggle('on', x === b));
   tab = b.dataset.t;
-  $('#hint2d').textContent = tab === 'section' ? 'Drag orange points · scroll to zoom · drag background to pan' : 'Scroll to zoom · drag to pan · click a frame to select';
-  draw2D(); renderSide();
+  const w = tab === 'weights';
+  $('#c2d').classList.toggle('hidden', w); $('#side2d').classList.toggle('hidden', w); $('#wpane').classList.toggle('hidden', !w);
+  $('#hint2d').textContent = w ? 'Masses are estimates: edit any of them · stability assumes a watertight deck and cockpit'
+    : tab === 'section' ? 'Drag orange points · scroll to zoom · drag background to pan' : 'Scroll to zoom · drag to pan · click a frame to select';
+  if (w) renderWeights(true); else { size2D(); draw2D(); renderSide(); }
 }));
 $('#hint2d').textContent = 'Drag orange points · scroll to zoom · drag background to pan';
 (() => {
@@ -713,13 +721,169 @@ $('#hint2d').textContent = 'Drag orange points · scroll to zoom · drag backgro
 function onResize() { resize3D(); size2D(); Object.keys(V).forEach((k) => delete V[k]); draw2D(); }
 window.addEventListener('resize', onResize);
 
+
+// ------------------------------------------------------------------ weights & stability
+const LAM = [
+  ['outer_mm', 'Mahogany (outer)', 'len'], ['carbon_plies', 'Carbon plies', 'int'],
+  ['carbon_gsm', 'Carbon g/m² per ply', 'num'], ['inner_mm', 'Cedar (inner)', 'len'],
+];
+const LAM2 = [
+  ['outer_density', 'Mahogany density', 'kg/m³'], ['inner_density', 'Cedar density', 'kg/m³'],
+  ['fibre_fraction', 'Carbon fibre fraction', ''], ['glue_kgm2', 'Epoxy per glue line', 'kg/m²'],
+  ['finish_kgm2', 'Fairing and finish', 'kg/m²'], ['framing_pct', 'Framing (% of shell)', '%'],
+];
+const fmtLam = (kind, v) => kind === 'len' ? (units === 'imperial' ? `${(v / 25.4).toFixed(3)}"` : `${v.toFixed(1)} mm`) : kind === 'int' ? String(v) : String(v);
+const parseLam = (kind, str) => {
+  if (kind === 'len') { const m = parseLen(units === 'imperial' && !/["']/.test(str) ? str + '"' : str); return m * 1000; }
+  return parseFloat(str);
+};
+const fmtAreal = (kgm2) => units === 'imperial' ? `${(kgm2 / LB * FT2).toFixed(2)} lb/ft²` : `${kgm2.toFixed(2)} kg/m²`;
+let stabTimer = null, stabCache = null;
+function renderWeights(full) {
+  if (!data) return;
+  const pane = $('#wpane'), W = data.weights, F = data.float, lam = design.laminate, wd = design.weights;
+  if (full || !pane.dataset.built) {
+    const items = wd.items;
+    pane.dataset.built = '1';
+    pane.innerHTML = `
+      <div class="col left">
+        <h4 id="wHead"></h4>
+        <table id="wtab"><thead><tr><th>Item</th><th>Mass</th><th>From transom</th><th>Above DWL</th><th>Basis</th><th></th></tr></thead><tbody></tbody></table>
+        <div class="row" style="margin-top:6px;display:flex;gap:8px"><button id="wAdd">Add item</button><span class="muted">Positions marked “auto” follow their part. Type a position to place it by hand.</span></div>
+      </div>
+      <div class="col right">
+        <h4>Condition</h4>
+        <div class="grid2">
+          <span>Load case</span><select id="wCond"><option value="sailing">Sailing (with crew)</option><option value="light">Light ship</option></select><span></span>
+          <span>Crew</span><input id="crewN" value="${wd.crew.count}"><span class="hd">people</span>
+          <span>Each</span><input id="crewM" value="${esc(fmtMass(wd.crew.mass))}"><span></span>
+          <span>Crew position</span><input id="crewX" value="${esc(fmtLen(wd.crew.x))}"><span class="hd">from transom</span>
+        </div>
+        <h4>Construction (outside → inside)</h4>
+        <div class="grid2"><span class="hd"></span><span class="hd">Hull</span><span class="hd">Deck</span>
+          ${LAM.map(([k, l, kind]) => `<span>${l}</span><input data-lam="hull.${k}" data-kind="${kind}" value="${esc(fmtLam(kind, lam.hull[k]))}"><input data-lam="deck.${k}" data-kind="${kind}" value="${esc(fmtLam(kind, lam.deck[k]))}">`).join('')}
+          <span>Skin weight</span><span id="arHull"></span><span id="arDeck"></span>
+        </div>
+        <div class="grid2">${LAM2.map(([k, l, u]) => `<span>${l}</span><input data-lam="${k}" data-kind="num" value="${lam[k]}"><span class="hd">${u}</span>`).join('')}</div>
+        <h4>Stability (righting arm GZ vs heel)</h4>
+        <div id="gzWrap"><canvas id="gzCanvas"></canvas><div id="gzTip"></div></div>
+        <div id="stabStats"></div>
+        <div class="muted">Heel to starboard at the floating trim, with G on the centreline. Assumes the deck and cockpit stay watertight (no downflooding). Preliminary, not a substitute for an ISO 12217 stability assessment.</div>
+      </div>`;
+    $('#wCond').value = wd.condition;
+    $('#wCond').onchange = (e) => { wd.condition = e.target.value; commit(); scheduleBuild(); };
+    $('#crewN').onchange = (e) => { const v = parseInt(e.target.value, 10); if (v >= 0) wd.crew.count = v; commit(); scheduleBuild(); };
+    $('#crewM').onchange = (e) => { const v = parseVal('kg', e.target.value); if (v > 0) wd.crew.mass = v; e.target.value = fmtMass(wd.crew.mass); commit(); scheduleBuild(); };
+    $('#crewX').onchange = (e) => { const v = parseLen(e.target.value); if (!isNaN(v)) wd.crew.x = v; e.target.value = fmtLen(wd.crew.x); commit(); scheduleBuild(); };
+    pane.querySelectorAll('[data-lam]').forEach((inp) => inp.onchange = () => {
+      const path = inp.dataset.lam.split('.'), kind = inp.dataset.kind, v = parseLam(kind, inp.value);
+      if (isNaN(v) || v < 0) { toast('Could not read that value'); }
+      else { if (path.length === 2) lam[path[0]][path[1]] = kind === 'int' ? Math.round(v) : v; else lam[path[0]] = v; commit(); scheduleBuild(); }
+      inp.value = path.length === 2 ? fmtLam(kind, lam[path[0]][path[1]]) : lam[path[0]];
+    });
+    $('#wAdd').onclick = () => { items.push({ name: 'New item', mass: 10, at: null, x: design.hull.loa / 2, z: 0.3 }); commit(); scheduleBuild(); setTimeout(() => renderWeights(true), 0); };
+    const cvg = $('#gzCanvas');
+    cvg.onpointermove = (e) => gzHover(e); cvg.onpointerleave = () => { $('#gzTip').style.display = 'none'; drawGZ(); };
+  }
+  // table body (rebuilt each time, but inputs keep focus by skipping a rebuild while typing in the table)
+  const tb = $('#wtab tbody');
+  if (!tb.contains(document.activeElement)) {
+    tb.innerHTML = W.rows.map((r) => {
+      if (r.auto) return `<tr><td>${esc(r.name)}</td><td>${fmtMass(r.mass)}</td><td>${fmtLen(r.x)}</td><td>${fmtLen(r.z)}</td><td class="basis">${esc(r.basis)}</td><td></td></tr>`;
+      const it = design.weights.items[r.index];
+      return `<tr data-i="${r.index}"><td><input class="nm" data-f="name" value="${esc(it.name)}"></td><td><input data-f="mass" value="${esc(fmtMass(it.mass))}"></td>
+        <td><input data-f="x" value="${esc(fmtLen(r.x))}"></td><td><input data-f="z" value="${esc(fmtLen(r.z))}"></td>
+        <td class="basis">${it.at ? 'auto' : (it.was_at ? `by hand · <a href="#" data-reset="${r.index}">auto</a>` : 'by hand')}</td><td><button class="x" title="Remove" data-del="${r.index}">×</button></td></tr>`;
+    }).join('') + `<tr class="total"><td>Total</td><td>${fmtMass(W.total)}</td><td>${fmtLen(W.lcg)}</td><td>${fmtLen(W.vcg)}</td><td class="basis">LCG, VCG</td><td></td></tr>`;
+    tb.querySelectorAll('input').forEach((inp) => {
+      inp.onchange = () => {
+        const it = design.weights.items[+inp.closest('tr').dataset.i], f = inp.dataset.f;
+        if (f === 'name') it.name = inp.value;
+        else if (f === 'mass') { const v = parseVal('kg', inp.value); if (v >= 0) it.mass = v; }
+        else {
+          const v = parseLen(inp.value);
+          if (!isNaN(v)) { if (it.at) { const r = W.rows.find((q) => q.index === design.weights.items.indexOf(it)); it.was_at = it.at; it.at = null; it.x = r.x; it.z = r.z; } it[f] = v; }
+        }
+        inp.blur(); commit(); scheduleBuild();
+      };
+      inp.onkeydown = (e) => { if (e.key === 'Enter') inp.blur(); };
+    });
+    tb.querySelectorAll('[data-del]').forEach((b) => b.onclick = () => { design.weights.items.splice(+b.dataset.del, 1); commit(); scheduleBuild(); });
+    tb.querySelectorAll('[data-reset]').forEach((a) => a.onclick = (e) => { e.preventDefault(); const it = design.weights.items[+a.dataset.reset]; it.at = it.was_at; delete it.was_at; commit(); scheduleBuild(); });
+  }
+  $('#wHead').textContent = `Weight estimate · ${wd.condition === 'sailing' ? 'sailing, with crew' : 'light ship'}`;
+  $('#arHull').textContent = fmtAreal(W.areal.hull.total); $('#arDeck').textContent = fmtAreal(W.areal.deck.total);
+  // stability is slower (~50-120 ms): run it shortly after edits settle
+  clearTimeout(stabTimer);
+  stabTimer = setTimeout(() => { stabCache = stability(data); drawGZ(); renderStabStats(); }, 120);
+  if (stabCache) { drawGZ(); renderStabStats(); }
+}
+function renderStabStats() {
+  const S = stabCache, F = data.float; if (!S) return;
+  const st = (k, v) => `<div class="stat"><span>${k}</span><span>${v}</span></div>`;
+  const deg = (d) => d == null ? '—' : `${d.toFixed(0)}°`;
+  const rm = (kgm) => units === 'imperial' ? `${Math.round(kgm / LB / 0.3048).toLocaleString()} ft·lb` : `${Math.round(kgm).toLocaleString()} kg·m`;
+  $('#stabStats').innerHTML = st('Displacement', fmtMass(F.weight)) +
+    st('Max righting arm', `${fmtLen(S.max_gz)} at ${deg(S.max_deg)}`) + st('Righting moment at 30°', rm(S.rm30)) +
+    st('Righting moment per degree (small angles)', rm(S.rm1)) + st('Angle of vanishing stability', deg(S.avs));
+}
+let gzHoverDeg = null;
+function gzGeom() {
+  const c = $('#gzCanvas'), r = c.getBoundingClientRect(), dpr = window.devicePixelRatio;
+  if (c.width !== Math.round(r.width * dpr)) { c.width = Math.round(r.width * dpr); c.height = Math.round(r.height * dpr); }
+  const g = c.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const pts = stabCache.points, conv = (v) => units === 'imperial' ? v / 0.3048 : v;
+  const ys = pts.map((p) => conv(p.gz)), ymax = Math.max(...ys) * 1.12, ymin = Math.min(0, ...ys) * 1.12;
+  const pad = { l: 44, r: 10, t: 10, b: 24 }, w = r.width - pad.l - pad.r, h = r.height - pad.t - pad.b;
+  const X = (d) => pad.l + d / 180 * w, Y = (v) => pad.t + (ymax - v) / (ymax - ymin) * h;
+  return { g, r, pts, ys, ymin, ymax, X, Y, pad, w, h };
+}
+function drawGZ() {
+  if (!stabCache || tab !== 'weights') return;
+  const { g, r, pts, ys, ymin, ymax, X, Y, pad, h } = gzGeom();
+  g.clearRect(0, 0, r.width, r.height);
+  g.font = '11px -apple-system, sans-serif'; g.fillStyle = '#6b7280'; g.strokeStyle = '#ece8e1'; g.lineWidth = 1;
+  const unit = units === 'imperial' ? 'ft' : 'm';
+  const step = (ymax - ymin) > 4 ? 1 : (ymax - ymin) > 1.5 ? 0.5 : 0.2;
+  for (let v = Math.ceil(ymin / step) * step; v <= ymax; v += step) {
+    g.beginPath(); g.moveTo(pad.l, Y(v)); g.lineTo(r.width - pad.r, Y(v)); g.stroke();
+    g.fillText(`${+v.toFixed(1)}`, 6, Y(v) + 4);
+  }
+  for (let d = 0; d <= 180; d += 30) { g.fillText(`${d}°`, X(d) - 8, pad.t + h + 16); }
+  g.fillText(unit, 6, pad.t + 2);
+  g.strokeStyle = '#9aa0a6'; g.beginPath(); g.moveTo(pad.l, Y(0)); g.lineTo(r.width - pad.r, Y(0)); g.stroke();
+  g.strokeStyle = '#0f5e8c'; g.lineWidth = 2; g.lineJoin = 'round'; g.beginPath();
+  pts.forEach((p, i) => (i ? g.lineTo(X(p.deg), Y(ys[i])) : g.moveTo(X(p.deg), Y(ys[i])))); g.stroke();
+  const S = stabCache, conv = (v) => units === 'imperial' ? v / 0.3048 : v;
+  const mark = (d, v, label, dy) => { g.fillStyle = '#fff'; g.strokeStyle = '#0f5e8c'; g.lineWidth = 2; g.beginPath(); g.arc(X(d), Y(v), 4, 0, 7); g.fill(); g.stroke(); g.fillStyle = '#1d232b'; g.fillText(label, X(d) + 6, Y(v) + dy); };
+  mark(S.max_deg, conv(S.max_gz), `max ${S.max_deg}°`, -6);
+  if (S.avs != null && S.avs < 180) mark(S.avs, 0, `AVS ${S.avs.toFixed(0)}°`, -8);
+  if (gzHoverDeg != null) {
+    const i = pts.reduce((b, p, k) => Math.abs(p.deg - gzHoverDeg) < Math.abs(pts[b].deg - gzHoverDeg) ? k : b, 0);
+    g.strokeStyle = '#c8c3b8'; g.lineWidth = 1; g.beginPath(); g.moveTo(X(pts[i].deg), pad.t); g.lineTo(X(pts[i].deg), pad.t + h); g.stroke();
+    g.fillStyle = '#0f5e8c'; g.beginPath(); g.arc(X(pts[i].deg), Y(ys[i]), 4, 0, 7); g.fill();
+  }
+}
+function gzHover(e) {
+  if (!stabCache) return;
+  const { r, pts, X, pad, w } = gzGeom(), mx = e.clientX - r.left;
+  gzHoverDeg = Math.max(0, Math.min(180, (mx - pad.l) / w * 180));
+  const p = pts.reduce((b, q) => Math.abs(q.deg - gzHoverDeg) < Math.abs(b.deg - gzHoverDeg) ? q : b, pts[0]);
+  const tip = $('#gzTip'), rm = p.gz * data.float.weight;
+  tip.innerHTML = `<b>${p.deg}°</b> · GZ ${fmtLen(p.gz)} · RM ${units === 'imperial' ? Math.round(rm / LB / 0.3048).toLocaleString() + ' ft·lb' : Math.round(rm).toLocaleString() + ' kg·m'}`;
+  tip.style.display = 'block';
+  tip.style.left = `${Math.min(X(p.deg) + 10, r.width - tip.offsetWidth - 4)}px`; tip.style.top = '6px';
+  drawGZ();
+}
+
 // ------------------------------------------------------------------ data arrival
 let firstView = true;
 function onData() {
   build3D();
   if (firstView) { setView('iso'); firstView = false; }
-  updateReadout(); draw2D();
-  if (!drag) renderSide();
+  updateReadout();
+  if (tab === 'weights') renderWeights(false);
+  else { draw2D(); if (!drag) renderSide(); }
 }
 
 // ------------------------------------------------------------------ toolbar

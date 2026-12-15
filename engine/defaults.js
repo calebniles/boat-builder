@@ -31,6 +31,34 @@ export const DEFAULT_DESIGN = {
     mast_pos: 5.25, mast_rake: 1.0, mast_height: 14.6, boom_height: 0.85, boom_length: 5.0, boom_droop: 3.5,
     I: 12.16, J: 3.29, P: 13.41, E: 4.69, show_sails: true,
   },
+  // Construction, outside to inside: mahogany, carbon, cedar (sketch notes: 1/4" cedar, +/-45 UD, 1/4" mahogany).
+  laminate: {
+    hull: { outer_mm: 6.35, carbon_plies: 2, carbon_gsm: 300, inner_mm: 6.35 },
+    deck: { outer_mm: 4.0, carbon_plies: 1, carbon_gsm: 300, inner_mm: 6.35 },
+    outer_density: 545,   // kg/m3, Honduras/khaya mahogany
+    inner_density: 370,   // kg/m3, western red cedar
+    fibre_fraction: 0.55, // carbon fibre mass fraction in the wet-out plies
+    glue_kgm2: 0.25,      // epoxy per glue line (two lines: wood/carbon/wood)
+    finish_kgm2: 0.35,    // fairing, varnish, paint
+    framing_pct: 30,      // frames, bulkheads, stringers, keel floors, as % of shell weight
+  },
+  // Weight items. `at` places an item automatically on the part it belongs to; set at: null
+  // and give x (from transom) and z (above DWL) to place it by hand. Masses are estimates.
+  weights: {
+    condition: 'sailing',  // 'sailing' (with crew) or 'light' (light ship)
+    crew: { count: 4, mass: 85, x: 3.2, z: 0.9 },
+    items: [
+      { name: 'Keel fin (carbon)', mass: 70, at: 'fin' },
+      { name: 'Keel trunk, lifting gear, keel bolts', mass: 45, at: 'fin_root' },
+      { name: 'Rudder, stock and bearings', mass: 20, at: 'rudder' },
+      { name: 'Mast (carbon)', mass: 55, at: 'mast' },
+      { name: 'Boom', mass: 12, at: 'boom' },
+      { name: 'Standing and running rigging', mass: 30, at: 'rigging' },
+      { name: 'Sails (main and jib)', mass: 30, at: 'sails' },
+      { name: 'Deck hardware and winches', mass: 45, at: 'deck' },
+      { name: 'Safety gear, electronics, misc', mass: 40, at: 'cockpit' },
+    ],
+  },
   sketch: {
     image: 'sketch.jpg', ref_width: 1600, transom_px: [107.5, 767.0], bow_px: [1516.0, 751.8],
     sketch_loa: 32 * FT, stretch_to_loa: true, opacity: 0.5, show: true, nudge_x: 0.0, nudge_z: 0.0,
