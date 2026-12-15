@@ -149,3 +149,8 @@ main { display: flex; height: calc(100% - 46px); }
 #spane .bad { color: #a3361c; } #spane .bad::before { background: #d9532c; }
 #spane td.sm { color: var(--muted); font-size: 11px; text-align: left; white-space: normal; }
 #spane select { font-size: 12px; padding: 1px 4px; }
+
+#side2d table.dp td input { width: 70px; }
+#side2d table.dp tr.on td { background: #fff1e6; }
+#side2d table.dp tr[data-i] { cursor: pointer; }
+#side2d table.dp button.x { border: none; background: none; color: #999; cursor: pointer; font-size: 14px; padding: 0 4px; }

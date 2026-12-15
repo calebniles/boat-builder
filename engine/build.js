@@ -25,6 +25,8 @@ export function buildPayload(input) {
     sheer: t.map((v) => hull.sheerZ(v)),
     deck_cl: t.map((v) => hull.sheerZ(v) + hull.deckCrown(v)),
     half_beam: t.map((v) => hull.halfBeam(v)),
+    half_beam_base: t.map((v) => hull.baseHalfBeam(v)),
+    deck_plan: design.deck_plan.map((k) => ({ pos: k.pos, w: k.w, x: k.pos * hull.L, y: hull.halfBeam(k.pos), base: hull.baseHalfBeam(k.pos) })),
     waterlines: [-0.10, 0.0, 0.10, 0.20, 0.30].map((z) => ({ z, y: Hull.waterline(g.C, z) })),
     buttocks: [0.3, 0.6, 0.9, 1.2].map((y) => ({ y, z: Hull.buttock(g.C, y) })),
   };

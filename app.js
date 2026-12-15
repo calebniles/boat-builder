@@ -14,6 +14,7 @@ let design = null;     // the design being edited (source of truth)
 let data = null;       // last geometry payload from the server
 let sel = 5;           // selected frame index
 let tab = 'section';
+let planSel = -1;       // selected deck-plan point
 const hist = [];
 const redoStack = [];
 
@@ -543,6 +544,7 @@ function drawPlan(v) {
   const l = data.lines, x = l.x;
   vline(v, 0, '#eee'); hline(v, 0, '#c8c3b8', [4, 4]);
   const hb = x.map((xi, i) => [xi, l.half_beam[i]]);
+  if (design.deck_plan.some((k) => k.w)) poly(v, x.map((xi, i) => [xi, l.half_beam_base[i]]), false, '#a89f90', 1, [5, 4]);
   poly(v, [...hb, ...hb.slice().reverse().map(([a, b]) => [a, -b])], true, '#1d232b', 1.8, null, 'rgba(216,195,154,0.25)');
   l.waterlines.forEach((w) => {
     const pts = x.map((xi, i) => w.y[i] == null ? null : [xi, -w.y[i]]).filter(Boolean);
@@ -555,7 +557,11 @@ function drawPlan(v) {
   dot(v, m.mast_pos, 0, 5, '#1a1c1f');
   label(v, m.mast_pos, 0, 'mast', '#333', 7, -7); label(v, k.pos, 0, 'keel', '#333', -12, 16); label(v, r.pos, 0, 'rudder', '#333', -16, 16);
   ctx.fillStyle = '#1d232b'; ctx.font = '600 13px -apple-system, sans-serif';
-  ctx.fillText('Plan · deck outline (both sides) · waterlines on the lower half (blue = DWL)', 12, 20);
+  data.lines.deck_plan.forEach((k, i) => {
+    poly(v, [[k.x, k.base], [k.x, k.y]], false, '#ffb37a', 1);
+    dot(v, k.x, k.y, i === planSel ? 7 : 5.5, i === planSel ? '#ff7a1a' : '#fff', '#ff7a1a');
+  });
+  ctx.fillText('Plan · deck edge: drag the orange points, double-click the edge to add one · waterlines on the lower half (blue = DWL)', 12, 20);
 }
 function drawBody(v) {
   hline(v, 0, '#2f7fb5'); vline(v, 0, '#c8c3b8');
@@ -583,6 +589,10 @@ cv.addEventListener('pointerdown', (e) => {
   cv.setPointerCapture?.(e.pointerId);
   const v = V[tab]; if (!v || !data) return;
   const [X, Y] = mouseW(e);
+  if (tab === 'plan' && e.button === 0) {
+    const i = data.lines.deck_plan.findIndex((k) => { const [sx, sy] = W2S(v, k.x, k.y); return Math.hypot(sx - X, sy - Y) < 11; });
+    if (i >= 0) { drag = { plan: i }; planSel = i; draw2D(); renderSide(); return; }
+  }
   if (tab === 'section' && e.button === 0) {
     const P = pairs(data.stations[sel].pts);
     for (let j = 1; j <= 4; j++) for (const sgn of [1, -1]) {
@@ -595,6 +605,13 @@ cv.addEventListener('pointerdown', (e) => {
 window.addEventListener('pointermove', (e) => {
   const v = V[tab]; if (!v) return;
   const [X, Y] = mouseW(e);
+  if (drag && drag.plan != null) {
+    const [x, y] = S2W(v, X, Y), K = design.deck_plan, i = drag.plan, n = K.length;
+    if (i > 0 && i < n - 1) K[i].pos = +Math.min(K[i + 1].pos - 0.01, Math.max(K[i - 1].pos + 0.01, x / design.hull.loa)).toFixed(5);
+    const base = data.hullModel.baseHalfBeam(K[i].pos);
+    K[i].w = +Math.min(2, Math.max(-0.9, Math.abs(y) / base - 1)).toFixed(5);
+    scheduleBuild(); return;
+  }
   if (drag) {
     const st = data.stations[sel], [y, z] = S2W(v, X, Y);
     const B = pairs(st.base)[drag.j];
@@ -614,6 +631,26 @@ window.addEventListener('pointerup', (e) => {
   if (pan && !pan.moved && (tab === 'profile' || tab === 'plan' || tab === 'body')) pickStation(e);
   pan = null;
 });
+cv.addEventListener('dblclick', (e) => {
+  if (tab !== 'plan' || !data) return;
+  const v = V.plan, [X, Y] = mouseW(e), [x] = S2W(v, X, Y), t = x / design.hull.loa;
+  if (!(t > 0.005 && t < 0.995)) return;
+  const y = data.hullModel.halfBeam(t), [, sy] = W2S(v, x, y);
+  if (Math.abs(sy - Y) > 14) { toast('Double-click on the deck edge (the upper outline) to add a point there'); return; }
+  addPlanPoint(t);
+});
+function addPlanPoint(t) {
+  const K = design.deck_plan;
+  if (K.some((k) => Math.abs(k.pos - t) < 0.01)) { toast('There is already a deck point there'); return; }
+  K.push({ pos: +t.toFixed(5), w: +(data.hullModel.planScale(t) - 1).toFixed(5) });
+  K.sort((a, b) => a.pos - b.pos); planSel = K.findIndex((k) => Math.abs(k.pos - t) < 1e-5);
+  commit(); scheduleBuild();
+}
+function deletePlanPoint(i) {
+  const K = design.deck_plan;
+  if (i <= 0 || i >= K.length - 1) { toast('The transom and bow points stay; set them to the slider shape with Reset'); return; }
+  K.splice(i, 1); planSel = -1; commit(); scheduleBuild();
+}
 function pickStation(e) {
   const v = V[tab], [X, Y] = mouseW(e); let best = -1, bd = 8;
   data.stations.forEach((st, i) => {
@@ -695,7 +732,32 @@ function renderSide() {
     $('#fitHull').onclick = () => { fit('profile', ...bounds('profile')); draw2D(); };
     $('#fitAll').onclick = () => { fit('profile', ...bounds('profile_all')); draw2D(); };
   } else {
-    side.innerHTML = `<h4>Plan</h4><div class="muted">Deck outline in black, design waterline in blue, other waterlines dashed every ${units === 'imperial' ? '≈4"' : '10 cm'} (−10 cm to +30 cm). Click a frame to select it.</div>`;
+    const K = design.deck_plan, P = data.lines.deck_plan, n = K.length;
+    side.innerHTML = `<h4>Deck edge in plan</h4>
+      <table class="dp"><tr><th></th><th>From transom</th><th>Half-breadth</th><th></th></tr>
+      ${P.map((k, i) => `<tr class="${i === planSel ? 'on' : ''}" data-i="${i}"><td>${i === 0 ? 'Transom' : i === n - 1 ? 'Bow' : i}</td>
+        <td>${i === 0 || i === n - 1 ? fmtLen(k.x) : `<input data-f="x" value="${esc(fmtLen(k.x))}">`}</td>
+        <td><input data-f="y" value="${esc(fmtLen(k.y))}"></td>
+        <td>${i === 0 || i === n - 1 ? '' : `<button class="x" data-del="${i}" title="Remove this point">×</button>`}</td></tr>`).join('')}</table>
+      <div class="muted">Widest deck: ${(() => { const hb = data.lines.half_beam; let i = 0; hb.forEach((v, k) => { if (v > hb[i]) i = k; }); return `${fmtLen(2 * hb[i])} at ${fmtLen(data.lines.x[i])} from the transom`; })()}${design.deck_plan.some((k) => k.w) ? ` (the beam slider gives ${fmtLen(design.hull.beam)})` : ''}.</div>
+      <div class="row">Add at <input id="dpAdd" placeholder="${esc(units === 'imperial' ? "e.g. 27' 0\"" : 'e.g. 8.2')}" style="width:90px"><button id="dpAddB">Add</button></div>
+      <div class="row"><button id="dpReset">Reset deck plan to the sliders</button></div>
+      <div class="muted">Drag an orange point sideways to widen or narrow the deck there, or fore and aft to move it. The edge blends smoothly between points; the dashed line is the shape from the sliders. Each frame widens or narrows in proportion, so the frame shapes you drew keep their form. Changes are stored as a percentage, so they follow beam and LOA changes. Select a point and press Delete to remove it.</div>
+      <h4 style="margin-top:10px">Waterlines</h4><div class="muted">Lower half: design waterline in blue, others dashed every ${units === 'imperial' ? '≈4"' : '10 cm'}. Click a frame line to select it.</div>`;
+    side.querySelectorAll('tr[data-i]').forEach((tr) => tr.onclick = (e) => { if (e.target.tagName !== 'INPUT' && e.target.tagName !== 'BUTTON') { planSel = +tr.dataset.i; draw2D(); renderSide(); } });
+    side.querySelectorAll('.dp input').forEach((inp) => inp.onchange = () => {
+      const i = +inp.closest('tr').dataset.i, val = parseLen(inp.value);
+      if (isNaN(val) || val < 0) { toast('Could not read that value'); renderSide(); return; }
+      if (inp.dataset.f === 'x') {
+        const t = val / design.hull.loa;
+        if (t <= K[i - 1].pos + 0.005 || t >= K[i + 1].pos - 0.005) { toast('A point has to stay between its neighbours. Add a new point instead.'); renderSide(); return; }
+        K[i].pos = +t.toFixed(5);
+      } else K[i].w = +Math.min(2, Math.max(-0.9, val / data.hullModel.baseHalfBeam(K[i].pos) - 1)).toFixed(5);
+      planSel = i; commit(); scheduleBuild();
+    });
+    side.querySelectorAll('[data-del]').forEach((b) => b.onclick = () => deletePlanPoint(+b.dataset.del));
+    $('#dpAddB').onclick = () => { const x = parseLen($('#dpAdd').value); if (isNaN(x) || !(x > 0 && x < design.hull.loa)) { toast('Type a distance from the transom, inside the hull'); return; } addPlanPoint(x / design.hull.loa); };
+    $('#dpReset').onclick = () => { design.deck_plan.forEach((k) => k.w = 0); commit(); scheduleBuild(); };
   }
 }
 function interpStation(a, b, p) {
@@ -718,7 +780,7 @@ document.querySelectorAll('#tabs button').forEach((b) => b.addEventListener('cli
   $('#c2d').classList.toggle('hidden', w); $('#side2d').classList.toggle('hidden', w);
   $('#wpane').classList.toggle('hidden', tab !== 'weights'); $('#spane').classList.toggle('hidden', tab !== 'strength');
   $('#hint2d').textContent = tab === 'strength' ? 'Preliminary checks: green = meets your target factor of safety' : w ? 'Masses are estimates: edit any of them · stability assumes a watertight deck and cockpit'
-    : tab === 'section' ? 'Drag orange points · scroll to zoom · drag background to pan' : 'Scroll to zoom · drag to pan · click a frame to select';
+    : tab === 'section' ? 'Drag orange points · scroll to zoom · drag background to pan' : tab === 'plan' ? 'Drag the orange deck-edge points · double-click the edge to add one · scroll to zoom' : 'Scroll to zoom · drag to pan · click a frame to select';
   if (tab === 'weights') renderWeights(true); else if (tab === 'strength') renderStrength(true); else { size2D(); draw2D(); renderSide(); }
 }));
 $('#hint2d').textContent = 'Drag orange points · scroll to zoom · drag background to pan';
@@ -1148,6 +1210,7 @@ window.addEventListener('keydown', (e) => {
   const typing = ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName);
   if (e.metaKey && e.key.toLowerCase() === 'z') { if (typing) return; e.preventDefault(); e.shiftKey ? redo() : undo(); }
   else if (e.metaKey && e.key.toLowerCase() === 's') { e.preventDefault(); save(); }
+  else if (!typing && tab === 'plan' && planSel >= 0 && (e.key === 'Delete' || e.key === 'Backspace')) { e.preventDefault(); deletePlanPoint(planSel); }
   else if (!typing && (tab === 'section' || tab === 'body') && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) selectStation(sel + (e.key === 'ArrowRight' ? 1 : -1));
 });
 
@@ -1167,5 +1230,6 @@ window.addEventListener('keydown', (e) => {
 // debug hook (read-only helpers for automated checks)
 window.__boat = {
   get design() { return design; }, get data() { return data; }, get sel() { return sel; },
+  worldScreen(x, y) { const v = V[tab], r = cv.getBoundingClientRect(); const [X, Y] = W2S(v, x, y); return [r.left + X, r.top + Y]; },
   pointScreen(j) { const v = V[tab], st = data.stations[sel], P = pairs(st.pts)[j], r = cv.getBoundingClientRect(); const [X, Y] = W2S(v, P[0], P[1]); return [r.left + X, r.top + Y]; },
 };

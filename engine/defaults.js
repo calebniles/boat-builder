@@ -21,6 +21,9 @@ export const DEFAULT_DESIGN = {
     deck_crown: 0.05,
   },
   // d = hand edits (du, dv) for control points P1..P4 in section-normalised units
+  // Deck plan (deck edge at the hull-deck joint): points along the length, each a fractional change
+  // of the half-breadth from the slider shape (w = 0.05 is 5% wider). Blended smoothly between points.
+  deck_plan: [0, 0.25, 0.5, 0.75, 0.9, 1].map((pos) => ({ pos, w: 0 })),
   stations: Array.from({ length: 11 }, (_, i) => ({ pos: i / 10, d: zero4() })),
   keel: {
     pos: 5.13, draft: 2.13, root_chord: 0.56, tip_chord: 0.45, thickness: 0.12, rake: 0.0,
@@ -105,5 +108,12 @@ export function normalise(design) {
   }
   for (const e of [0, 1]) if (!seen.has(e)) st.push({ pos: e, d: zero4() });
   d.stations = st.sort((a, b) => a.pos - b.pos);
+  const ps = new Map();
+  for (const k of d.deck_plan || []) {
+    const p = Math.round(Math.min(1, Math.max(0, +k.pos || 0)) * 1e6) / 1e6;
+    if (!ps.has(p)) ps.set(p, Math.min(2, Math.max(-0.9, +k.w || 0)));
+  }
+  for (const e of [0, 1]) if (!ps.has(e)) ps.set(e, 0);
+  d.deck_plan = [...ps].sort((a, b) => a[0] - b[0]).map(([pos, w]) => ({ pos, w }));
   return d;
 }

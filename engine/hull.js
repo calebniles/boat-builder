@@ -93,6 +93,9 @@ export class Hull {
     this.stations = design.stations;
     this.spos = this.stations.map((s) => s.pos);
     this._delta = this.spos.length >= 2 ? makePchip(this.spos, this.stations.map((s) => s.d.flat())) : null;
+    // deck plan edits: relative change of the deck-edge half-breadth at chosen points, blended with PCHIP
+    const dp = design.deck_plan || [];
+    this._plan = dp.length >= 2 && dp.some((k) => k.w) ? makePchip(dp.map((k) => k.pos), dp.map((k) => [k.w])) : null;
   }
 
   // ---------- master curves (t = x / LOA) ----------
@@ -106,7 +109,9 @@ export class Hull {
     return z + (h.bow_keel_z - kb0) * f;
   }
   sheerZ(t) { const h = this.h; return h.fb_transom + (h.fb_bow - h.fb_transom) * t - h.sheer_sag * 4 * t * (1 - t); }
-  halfBeam(t) {
+  halfBeam(t) { return this.baseHalfBeam(t) * this.planScale(t); }
+  planScale(t) { return this._plan ? Math.max(0.05, 1 + this._plan(clamp(t, 0, 1))[0]) : 1; }
+  baseHalfBeam(t) {
     const h = this.h, tm = clamp(h.beam_pos, 0.05, 0.95);
     const Bm = h.beam / 2, Bt = h.transom_beam / 2, Bb = h.bow_beam / 2;
     const pa = Math.max(h.plan_aft_exp, 1), n = Math.max(h.plan_bow_fullness, 1.05);
