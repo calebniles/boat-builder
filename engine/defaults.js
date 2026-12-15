@@ -1,0 +1,65 @@
+// Baseline design: the "Tilly Scow" sketch, measured from the photo.
+// Coordinates (metres): x forward from the transom, y to starboard, z up from the
+// design waterline (DWL). Frame positions are fractions of LOA (0 = transom, 1 = bow).
+//
+// Melges 32 published data: draft 2.13 m, lead bulb ~712 kg, I 12.16, J 3.29,
+// P 13.41, E 4.69. Fin/bulb/rudder shapes are placeholders until real drawings.
+
+export const FT = 0.3048;
+const zero4 = () => [[0, 0], [0, 0], [0, 0], [0, 0]];
+
+export const DEFAULT_DESIGN = {
+  name: 'tilly-baseline',
+  notes: 'A scow x Sonderklasse. Baseline traced from the pencil sketch.',
+  hull: {
+    loa: 32 * FT, beam: 3.0, beam_pos: 0.55, transom_beam: 2.3, bow_beam: 0.9,
+    plan_aft_exp: 2.0, plan_bow_fullness: 2.0,
+    fb_transom: 0.37, fb_bow: 0.63, sheer_sag: 0.06,
+    keel_transom_z: -0.01, keel_low_z: -0.14, keel_low_pos: 0.55, keel_fwd_z: 0.105,
+    bow_rise_start: 0.95, bow_keel_z: 0.28, bow_bluntness: 2.5,
+    deadrise_transom: 5.0, deadrise_mid: 7.0, deadrise_bow: 14.0, flare: 30.0, bilge_round: 0.45,
+    deck_crown: 0.05,
+  },
+  // d = hand edits (du, dv) for control points P1..P4 in section-normalised units
+  stations: Array.from({ length: 11 }, (_, i) => ({ pos: i / 10, d: zero4() })),
+  keel: {
+    pos: 5.13, draft: 2.13, root_chord: 0.56, tip_chord: 0.45, thickness: 0.12, rake: 0.0,
+    bulb_length: 1.80, bulb_dia: 0.30, bulb_offset: -0.24, bulb_mass: 712.0,
+  },
+  rudder: { pos: 1.26, draft: 1.30, root_chord: 0.38, tip_chord: 0.21, thickness: 0.12, rake: 6.5, balance: 0.18 },
+  rig: {
+    mast_pos: 5.25, mast_rake: 1.0, mast_height: 14.6, boom_height: 0.85, boom_length: 5.0, boom_droop: 3.5,
+    I: 12.16, J: 3.29, P: 13.41, E: 4.69, show_sails: true,
+  },
+  sketch: {
+    image: 'sketch.jpg', ref_width: 1600, transom_px: [107.5, 767.0], bow_px: [1516.0, 751.8],
+    sketch_loa: 32 * FT, stretch_to_loa: true, opacity: 0.5, show: true, nudge_x: 0.0, nudge_z: 0.0,
+  },
+};
+
+const clone = (o) => JSON.parse(JSON.stringify(o));
+function merge(base, over) {
+  const out = clone(base);
+  for (const [k, v] of Object.entries(over || {})) {
+    if (v && typeof v === 'object' && !Array.isArray(v) && out[k] && typeof out[k] === 'object' && !Array.isArray(out[k])) out[k] = merge(out[k], v);
+    else out[k] = clone(v);
+  }
+  return out;
+}
+
+// Fill missing keys from the defaults and tidy the frame list (sorted, unique, ends present).
+export function normalise(design) {
+  const d = merge(DEFAULT_DESIGN, design);
+  const seen = new Set(), st = [];
+  for (const s of d.stations || []) {
+    const p = Math.round(Math.min(1, Math.max(0, +s.pos || 0)) * 1e6) / 1e6;
+    if (seen.has(p)) continue;
+    seen.add(p);
+    const dd = (s.d || []).slice(0, 4).map((x) => [+x[0] || 0, +x[1] || 0]);
+    while (dd.length < 4) dd.push([0, 0]);
+    st.push({ pos: p, d: dd, ...(s.name ? { name: s.name } : {}) });
+  }
+  for (const e of [0, 1]) if (!seen.has(e)) st.push({ pos: e, d: zero4() });
+  d.stations = st.sort((a, b) => a.pos - b.pos);
+  return d;
+}

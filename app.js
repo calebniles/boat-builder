@@ -1,0 +1,816 @@
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/OrbitControls.js';
+import { DEFAULT_DESIGN, normalise } from './engine/defaults.js';
+import { buildPayload } from './engine/build.js';
+import { makeSTL, makeOffsetsCSV, makeJSON, download } from './engine/exporters.js';
+
+const $ = (s) => document.querySelector(s);
+const IN = 0.0254, LB = 0.45359237, FT2 = 0.09290304;
+
+let units = localStorage.getItem('boatbuilder.units') || 'imperial';
+let design = null;     // the design being edited (source of truth)
+let data = null;       // last geometry payload from the server
+let sel = 5;           // selected frame index
+let tab = 'section';
+const hist = [];
+const redoStack = [];
+
+// ------------------------------------------------------------------ units
+function ftin(m) {
+  const neg = m < 0;
+  let e = Math.round(Math.abs(m) / IN * 8);
+  const ft = Math.floor(e / 96); e -= ft * 96;
+  const whole = Math.floor(e / 8); let n = e % 8, d = 8, fs = '';
+  if (n) { while (n % 2 === 0) { n /= 2; d /= 2; } fs = ` ${n}/${d}`; }
+  return ft ? `${neg ? '-' : ''}${ft}' ${whole}${fs}"` : `${neg ? '-' : ''}${whole}${fs}"`;
+}
+const esc = (t) => String(t).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+const fmtLen = (m) => units === 'imperial' ? ftin(m) : `${m.toFixed(3)} m`;
+const fmtArea = (a) => units === 'imperial' ? `${(a / FT2).toFixed(0)} ft²` : `${a.toFixed(2)} m²`;
+const fmtMass = (kg) => units === 'imperial' ? `${Math.round(kg / LB).toLocaleString()} lb` : `${Math.round(kg).toLocaleString()} kg`;
+function parseInches(s) {
+  s = s.replace(/("|in)\s*$/, '').trim();
+  if (!s) return 0;
+  let m = s.match(/^([\d.]+)(?:\s+(\d+)\/(\d+))?$/);
+  if (m) return +m[1] + (m[2] ? m[2] / m[3] : 0);
+  m = s.match(/^(\d+)\/(\d+)$/);
+  return m ? m[1] / m[2] : NaN;
+}
+function parseLen(s) {
+  s = String(s).trim().replace(/[″”]/g, '"').replace(/[′’]/g, "'");
+  if (units === 'metric') {
+    const m = s.match(/^(-?[\d.]+)\s*(mm|cm|m)?$/i);
+    if (!m) return NaN;
+    const u = (m[2] || 'm').toLowerCase();
+    return u === 'mm' ? m[1] / 1000 : u === 'cm' ? m[1] / 100 : +m[1];
+  }
+  const neg = s.startsWith('-'); if (neg) s = s.slice(1).trim();
+  let ft = 0, inch = 0, m;
+  if ((m = s.match(/^([\d.]+)\s*'\s*(.*)$/))) { ft = +m[1]; if (m[2].trim()) inch = parseInches(m[2].trim()); }
+  else if (/("|in)\s*$/.test(s)) inch = parseInches(s);
+  else { ft = parseFloat(s); if (isNaN(ft)) return NaN; }
+  if (isNaN(inch)) return NaN;
+  const r = (ft * 12 + inch) * IN;
+  return neg ? -r : r;
+}
+
+// ------------------------------------------------------------------ parameters
+// kind: len (m), frac (fraction of LOA), deg, num, kg, bool
+const GROUPS = [
+  { title: 'Main dimensions', open: true, items: [
+    ['hull.loa', 'Length overall (LOA)', 'len', 6, 14, 'Everything along the length scales with LOA.'],
+    ['hull.beam', 'Max beam (deck)', 'len', 1.8, 4.5],
+    ['hull.beam_pos', 'Max beam position', 'frac', 0.3, 0.8, 'From the transom.'],
+    ['hull.transom_beam', 'Transom width', 'len', 0.5, 4.0],
+    ['hull.bow_beam', 'Bow width', 'len', 0.05, 2.5, 'Wide = A scow bow, narrow = Sonder bow.'],
+    ['hull.plan_bow_fullness', 'Bow plan bluntness', 'num', 1.1, 5, 'Higher = fuller, squarer bow in plan.'],
+    ['hull.plan_aft_exp', 'Aft plan fullness', 'num', 1, 4, 'Higher = beam carried further aft.'],
+  ]},
+  { title: 'Freeboard & sheer', open: true, items: [
+    ['hull.fb_transom', 'Freeboard at transom', 'len', 0.1, 1.2, 'Deck edge above the design waterline.'],
+    ['hull.fb_bow', 'Freeboard at bow', 'len', 0.1, 1.5],
+    ['hull.sheer_sag', 'Sheer spring', 'len', -0.2, 0.3, 'How much the sheer dips amidships.'],
+    ['hull.deck_crown', 'Deck crown', 'len', 0, 0.25, 'Camber at max beam.'],
+  ]},
+  { title: 'Rocker & bow profile', open: false, items: [
+    ['hull.keel_low_z', 'Canoe body draft', 'len', -0.6, 0, 'Lowest point of the hull bottom (negative = below DWL).'],
+    ['hull.keel_low_pos', 'Low point position', 'frac', 0.2, 0.8],
+    ['hull.keel_transom_z', 'Bottom height at transom', 'len', -0.4, 0.3, 'Negative = immersed transom.'],
+    ['hull.keel_fwd_z', 'Forward rocker', 'len', -0.3, 0.6, 'Bottom height at the bow before the upturn.'],
+    ['hull.bow_rise_start', 'Bow upturn starts', 'frac', 0.6, 0.99],
+    ['hull.bow_keel_z', 'Bottom of bow (stem foot)', 'len', -0.2, 1.2],
+    ['hull.bow_bluntness', 'Forefoot tightness', 'num', 1.1, 6, 'Higher = tighter radius into a vertical bow face.'],
+  ]},
+  { title: 'Section shape', open: false, items: [
+    ['hull.deadrise_transom', 'Deadrise at transom', 'deg', 0, 30],
+    ['hull.deadrise_mid', 'Deadrise amidships', 'deg', 0, 30],
+    ['hull.deadrise_bow', 'Deadrise forward', 'deg', 0, 45],
+    ['hull.flare', 'Topside flare', 'deg', -10, 50, 'Degrees from vertical; positive flares outward.'],
+    ['hull.bilge_round', 'Bilge roundness', 'num', 0, 1, '0 = hard chine, 1 = soft round bilge.'],
+  ]},
+  { title: 'Keel — Melges 32 (placeholder shape)', open: true, items: [
+    ['keel.pos', 'Keel position (¼ chord at root)', 'len', 2, 8, 'From the transom.'],
+    ['keel.draft', 'Draft', 'len', 1.0, 3.0],
+    ['keel.rake', 'Fin sweep', 'deg', -10, 30, 'Positive = tip aft.'],
+    ['keel.root_chord', 'Fin root chord', 'len', 0.3, 1.2],
+    ['keel.tip_chord', 'Fin tip chord', 'len', 0.2, 1.0],
+    ['keel.thickness', 'Fin thickness (t/c)', 'num', 0.06, 0.2],
+    ['keel.bulb_length', 'Bulb length', 'len', 0.8, 2.8],
+    ['keel.bulb_dia', 'Bulb diameter', 'len', 0.15, 0.5],
+    ['keel.bulb_offset', 'Bulb fore/aft offset', 'len', -0.8, 0.8],
+    ['keel.bulb_mass', 'Bulb mass (spec)', 'kg', 300, 1200],
+  ]},
+  { title: 'Rudder', open: true, items: [
+    ['rudder.pos', 'Rudder stock position', 'len', -0.3, 3, 'From the transom.'],
+    ['rudder.draft', 'Rudder tip below DWL', 'len', 0.6, 2.2],
+    ['rudder.rake', 'Rudder rake', 'deg', -10, 20],
+    ['rudder.root_chord', 'Root chord', 'len', 0.2, 0.7],
+    ['rudder.tip_chord', 'Tip chord', 'len', 0.1, 0.6],
+    ['rudder.thickness', 'Thickness (t/c)', 'num', 0.08, 0.18],
+    ['rudder.balance', 'Balance (chord ahead of stock)', 'num', 0, 0.4],
+  ]},
+  { title: 'Rig — Melges 32', open: false, items: [
+    ['rig.mast_pos', 'Mast position', 'len', 2, 8, 'From the transom.'],
+    ['rig.mast_rake', 'Mast rake', 'deg', -3, 6],
+    ['rig.mast_height', 'Mast height above deck', 'len', 8, 18],
+    ['rig.boom_height', 'Gooseneck above deck', 'len', 0.3, 2],
+    ['rig.boom_length', 'Boom length', 'len', 2, 7],
+    ['rig.boom_droop', 'Boom angle (aft end down)', 'deg', -5, 10],
+    ['rig.I', 'I (foretriangle height)', 'len', 6, 16],
+    ['rig.J', 'J (foretriangle base)', 'len', 1.5, 5],
+    ['rig.P', 'P (main luff)', 'len', 6, 17],
+    ['rig.E', 'E (main foot)', 'len', 2, 7],
+  ]},
+];
+
+const getP = (path) => path.split('.').reduce((o, k) => o[k], design);
+function setP(path, v) { const ks = path.split('.'); const last = ks.pop(); ks.reduce((o, k) => o[k], design)[last] = v; }
+function showVal(kind, v) {
+  if (kind === 'len') return fmtLen(v);
+  if (kind === 'frac') return `${(v * 100).toFixed(1)}%`;
+  if (kind === 'deg') return `${v.toFixed(1)}°`;
+  if (kind === 'kg') return fmtMass(v);
+  return v.toFixed(2);
+}
+function parseVal(kind, s) {
+  if (kind === 'len') return parseLen(s);
+  const n = parseFloat(String(s).replace(/[%°a-z,\s]/gi, ''));
+  if (isNaN(n)) return NaN;
+  if (kind === 'frac') return n / 100;
+  if (kind === 'kg') return units === 'imperial' ? n * LB : n;
+  return n;
+}
+const controls = [];
+function buildParams() {
+  const root = $('#params'); root.innerHTML = '';
+  for (const g of GROUPS) {
+    const det = document.createElement('details'); det.className = 'grp'; det.open = g.open;
+    det.innerHTML = `<summary>${g.title}</summary>`;
+    for (const [path, label, kind, min, max, help] of g.items) {
+      const div = document.createElement('div'); div.className = 'prm';
+      const step = kind === 'deg' ? 0.5 : kind === 'kg' ? 1 : (max - min) / 400;
+      div.innerHTML = `<div class="top"><label>${label}</label><input class="val" spellcheck="false"></div>
+        <input type="range" min="${min}" max="${max}" step="${step}">${help ? `<div class="help">${help}</div>` : ''}`;
+      const val = div.querySelector('.val'), rng = div.querySelector('input[type=range]'), hl = div.querySelector('.help');
+      const c = { path, kind, val, rng, hl, help, min, max };
+      rng.addEventListener('input', () => { setP(path, +rng.value); refreshOne(c); scheduleBuild(); });
+      rng.addEventListener('change', commit);
+      val.addEventListener('change', () => {
+        const v = parseVal(kind, val.value);
+        if (isNaN(v)) { toast('Could not read that value'); refreshOne(c); return; }
+        setP(path, v); refreshOne(c); scheduleBuild(); commit();
+      });
+      val.addEventListener('keydown', (e) => { if (e.key === 'Enter') val.blur(); });
+      controls.push(c); det.appendChild(div);
+    }
+    root.appendChild(det);
+  }
+  const extra = document.createElement('div'); extra.className = 'note';
+  extra.innerHTML = `Lengths accept <b>32' 6"</b>, <b>32.5</b> (ft), <b>14"</b> or metres when metric is on.<br><br>
+    Keel fin, bulb, rudder and mast-section shapes are placeholders sized from published Melges 32 data (draft 2.13 m, ~712 kg bulb, I/J/P/E). Real profiles come in step 2.`;
+  root.appendChild(extra);
+}
+function refreshOne(c) {
+  const v = getP(c.path);
+  if (document.activeElement !== c.val) c.val.value = showVal(c.kind, v);
+  if (v < +c.rng.min) c.rng.min = v; if (v > +c.rng.max) c.rng.max = v;
+  c.rng.value = v;
+  if (c.kind === 'frac' && c.hl) c.hl.textContent = `${c.help || ''} = ${fmtLen(v * design.hull.loa)}`.trim();
+}
+const refreshParams = () => controls.forEach(refreshOne);
+
+// ------------------------------------------------------------------ history / build
+function commit() {
+  const s = JSON.stringify(design);
+  if (hist[hist.length - 1] !== s) { hist.push(s); if (hist.length > 200) hist.shift(); redoStack.length = 0; }
+  localStorage.setItem('boatbuilder.autosave', s);
+  updateUndo();
+}
+function updateUndo() { $('#undoBtn').disabled = hist.length < 2; $('#redoBtn').disabled = !redoStack.length; }
+function undo() { if (hist.length < 2) return; redoStack.push(hist.pop()); restore(hist[hist.length - 1]); }
+function redo() { if (!redoStack.length) return; const s = redoStack.pop(); hist.push(s); restore(s); }
+function restore(s) { design = JSON.parse(s); localStorage.setItem('boatbuilder.autosave', s); afterDesignChange(); updateUndo(); }
+function afterDesignChange() {
+  $('#designName').value = design.name || '';
+  sel = Math.min(sel, design.stations.length - 1);
+  refreshParams(); scheduleBuild();
+}
+
+// The whole design is rebuilt in the browser (~20 ms); slider drags coalesce to one build per frame.
+let buildQueued = false;
+function scheduleBuild() {
+  if (buildQueued) return;
+  buildQueued = true;
+  requestAnimationFrame(() => {
+    buildQueued = false;
+    try { data = buildPayload(design); onData(); status(''); }
+    catch (e) { console.error(e); status('⚠ ' + e.message); }
+  });
+}
+let statusTimer;
+function status(s) { $('#status').textContent = s; }
+function toast(s, ms = 2600) { const t = $('#toast'); t.textContent = s; t.classList.add('show'); clearTimeout(statusTimer); statusTimer = setTimeout(() => t.classList.remove('show'), ms); }
+
+// ------------------------------------------------------------------ 3D view
+const v3 = $('#view3d');
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(window.devicePixelRatio);
+v3.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(32, 1, 0.05, 800);
+camera.up.set(0, 0, 1);
+const orbit = new OrbitControls(camera, renderer.domElement);
+orbit.enableDamping = true; orbit.dampingFactor = 0.12;
+scene.add(new THREE.HemisphereLight(0xffffff, 0x8a8f96, 1.6));
+const sun = new THREE.DirectionalLight(0xffffff, 1.6); sun.position.set(-6, -10, 14); scene.add(sun);
+const sun2 = new THREE.DirectionalLight(0xffffff, 0.6); sun2.position.set(10, 8, 4); scene.add(sun2);
+const G = { hull: new THREE.Group(), rig: new THREE.Group(), sails: new THREE.Group(), frames: new THREE.Group(), water: new THREE.Group() };
+Object.values(G).forEach((g) => scene.add(g));
+const MAT = {
+  hull: new THREE.MeshStandardMaterial({ color: 0x8c4a2b, roughness: 0.32, metalness: 0.05, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 }),
+  deck: new THREE.MeshStandardMaterial({ color: 0xd8c39a, roughness: 0.6, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 }),
+  lead: new THREE.MeshStandardMaterial({ color: 0x55595e, roughness: 0.5, metalness: 0.3 }),
+  foil: new THREE.MeshStandardMaterial({ color: 0x24282d, roughness: 0.35 }),
+  spar: new THREE.MeshStandardMaterial({ color: 0x1a1c1f, roughness: 0.45 }),
+  sail: new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9, transparent: true, opacity: 0.5, side: THREE.DoubleSide, depthWrite: false }),
+  water: new THREE.MeshBasicMaterial({ color: 0x3d8cc4, transparent: true, opacity: 0.16, side: THREE.DoubleSide, depthWrite: false }),
+  frame: new THREE.LineBasicMaterial({ color: 0xf7efe2, transparent: true, opacity: 0.85 }),
+  frameSel: new THREE.LineBasicMaterial({ color: 0xff7a1a }),
+  wire: new THREE.LineBasicMaterial({ color: 0x333333 }),
+  dwl: new THREE.LineBasicMaterial({ color: 0x1f6fa8 }),
+};
+function clearGroup(g) { while (g.children.length) { const o = g.children.pop(); o.geometry?.dispose(); } }
+function gridGeom(rows, cols, pos) {
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  const idx = [];
+  for (let i = 0; i < rows - 1; i++) for (let j = 0; j < cols - 1; j++) {
+    const a = i * cols + j, b = a + 1, c = a + cols, d = c + 1;
+    idx.push(a, c, b, b, c, d);
+  }
+  geo.setIndex(idx); geo.computeVertexNormals(); return geo;
+}
+function fanGeom(ring) {
+  const n = ring.length / 3; let cx = 0, cy = 0, cz = 0;
+  for (let i = 0; i < n; i++) { cx += ring[3 * i]; cy += ring[3 * i + 1]; cz += ring[3 * i + 2]; }
+  const pos = [...ring, cx / n, cy / n, cz / n], idx = [];
+  for (let i = 0; i < n; i++) idx.push(n, i, (i + 1) % n);
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); geo.setIndex(idx); geo.computeVertexNormals(); return geo;
+}
+function meshGeom(p) {
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(p.pos, 3)); geo.setIndex(p.idx); geo.computeVertexNormals(); return geo;
+}
+const line = (pts, mat) => new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts.map((p) => new THREE.Vector3(...p))), mat);
+
+function build3D() {
+  Object.values(G).forEach(clearGroup);
+  const d = data;
+  G.hull.add(new THREE.Mesh(gridGeom(d.hull.rows, d.hull.cols, d.hull.pos), MAT.hull));
+  G.hull.add(new THREE.Mesh(gridGeom(d.deck.rows, d.deck.cols, d.deck.pos), MAT.deck));
+  d.ends.forEach((r) => G.hull.add(new THREE.Mesh(fanGeom(r), MAT.hull)));
+  G.hull.add(new THREE.Mesh(meshGeom(d.parts.keel_fin), MAT.foil));
+  G.hull.add(new THREE.Mesh(meshGeom(d.parts.keel_bulb), MAT.lead));
+  G.hull.add(new THREE.Mesh(meshGeom(d.parts.rudder), MAT.foil));
+  G.rig.add(new THREE.Mesh(meshGeom(d.parts.mast), MAT.spar));
+  G.rig.add(new THREE.Mesh(meshGeom(d.parts.boom), MAT.spar));
+  Object.values(d.rig_lines).forEach((l) => G.rig.add(line(l, MAT.wire)));
+  for (const s of Object.values(d.sails)) {
+    const geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.Float32BufferAttribute(s.flat(), 3)); geo.computeVertexNormals();
+    G.sails.add(new THREE.Mesh(geo, MAT.sail));
+  }
+  // frames
+  d.stations.forEach((st, i) => {
+    const c = st.curve, pts = [];
+    for (let k = c.length / 2 - 1; k >= 0; k--) pts.push([st.x, -c[2 * k], c[2 * k + 1]]);
+    for (let k = 1; k < c.length / 2; k++) pts.push([st.x, c[2 * k], c[2 * k + 1]]);
+    for (let q = 1; q >= -1; q -= 0.125) pts.push([st.x, st.Y * q, st.zs + st.crown * (1 - q * q)]);
+    const l = line(pts, i === sel ? MAT.frameSel : MAT.frame); l.renderOrder = 2; G.frames.add(l);
+  });
+  // water
+  const L = design.hull.loa;
+  const wp = new THREE.Mesh(new THREE.PlaneGeometry(L * 2.2, L * 1.4), MAT.water); wp.position.set(L / 2, 0, 0); G.water.add(wp);
+  applyToggles();
+}
+function applyToggles() {
+  G.sails.visible = $('#showSails').checked;
+  G.water.visible = $('#showWater').checked;
+  G.frames.visible = $('#showFrames').checked;
+}
+['#showSails', '#showWater', '#showFrames'].forEach((s) => $(s).addEventListener('change', applyToggles));
+
+function setView(v) {
+  const L = design.hull.loa, tgt = new THREE.Vector3(L / 2, 0, -0.2), dist = L * 1.75;
+  const dirs = { iso: [0.55, -0.95, 0.5], profile: [0, -1, 0.0001], plan: [0, -0.0001, 1], bow: [1, 0, 0.12], stern: [-1, 0, 0.12] };
+  const dv = new THREE.Vector3(...dirs[v]).normalize();
+  orbit.target.copy(tgt); camera.position.copy(tgt).addScaledVector(dv, dist); orbit.update();
+}
+document.querySelectorAll('#viewBtns button').forEach((b) => b.addEventListener('click', () => setView(b.dataset.v)));
+function resize3D() {
+  const w = v3.clientWidth, h = v3.clientHeight;
+  renderer.setSize(w, h); camera.aspect = w / h; camera.updateProjectionMatrix();
+}
+(function loop() { requestAnimationFrame(loop); orbit.update(); renderer.render(scene, camera); })();
+
+// ------------------------------------------------------------------ readout
+function kv(k, v, warn) { return `<div class="kv${warn ? ' warn' : ''}"><span>${k}</span><span>${v}</span></div>`; }
+function updateReadout() {
+  const h = data.hydro, b = data.balance, k = design.keel;
+  const lead = b.lead_pct, leadWarn = lead < 3 || lead > 20;
+  const bulbErr = Math.abs(b.bulb_mass_from_volume - k.bulb_mass) / k.bulb_mass > 0.1;
+  $('#readout').innerHTML = `
+    <h4>Floating at the sketch waterline</h4>
+    ${kv('Displacement', fmtMass(h.total_mass || 0))}
+    ${kv('&nbsp;&nbsp;canoe body', fmtMass(h.mass || 0))}
+    ${kv('&nbsp;&nbsp;keel + rudder', fmtMass(h.appendage_volume * 1025))}
+    ${kv('LWL', fmtLen(h.lwl || 0))}
+    ${kv('Beam at waterline', fmtLen(h.bwl || 0))}
+    ${kv('Canoe body draft', fmtLen(h.t_canoe || 0))}
+    ${kv('Draft (keel)', fmtLen(k.draft))}
+    ${kv('Prismatic Cp', (h.cp || 0).toFixed(3))}
+    ${kv('Block Cb', (h.cb || 0).toFixed(3))}
+    ${kv('Wetted surface (canoe)', fmtArea(h.wetted || 0))}
+    ${kv('Waterplane area', fmtArea(h.awp || 0))}
+    ${kv('LCB from transom', fmtLen(h.lcb || 0))}
+    ${kv('LCF from transom', fmtLen(h.lcf || 0))}
+    ${kv('BM (transverse)', fmtLen(h.bm || 0))}
+    ${kv('Disp/length ratio', (h.disp_len || 0).toFixed(0))}
+    <h4>Rig & balance</h4>
+    ${kv('Sail area (main + jib)', fmtArea(b.sail_total))}
+    ${kv('SA / displacement', b.sa_disp.toFixed(1))}
+    ${kv('CE from transom', fmtLen(b.ce_x))}
+    ${kv('CLR from transom', fmtLen(b.clr_x))}
+    ${kv('Lead (CE ahead of CLR)', `${fmtLen(b.lead)} · ${lead.toFixed(1)}% LWL`, leadWarn)}
+    <h4>Keel</h4>
+    ${kv('Bulb mass (lead, from shape)', fmtMass(b.bulb_mass_from_volume), bulbErr)}
+    ${kv('Bulb mass (spec)', fmtMass(k.bulb_mass))}
+    <div class="muted" style="margin-top:6px">Weight estimate and flotation at the real weight come in step 2.</div>`;
+}
+
+// ------------------------------------------------------------------ 2D views
+const cv = $('#c2d');
+let ctx = cv.getContext('2d');
+const off = document.createElement('canvas');
+function offCtx() {
+  off.width = cv.width; off.height = cv.height;
+  const c = off.getContext('2d'), dpr = window.devicePixelRatio;
+  c.setTransform(dpr, 0, 0, dpr, 0, 0); c.clearRect(0, 0, off.width, off.height); return c;
+}
+const V = {}; // per-tab view transforms {s, ox, oy}
+const sketchImg = new Image(); sketchImg.src = 'sketch.jpg'; sketchImg.onload = () => draw2D();
+const W2S = (v, x, z) => [v.ox + x * v.s, v.oy - z * v.s];
+const S2W = (v, X, Y) => [(X - v.ox) / v.s, (v.oy - Y) / v.s];
+function size2D() {
+  const r = cv.getBoundingClientRect(), dpr = window.devicePixelRatio;
+  cv.width = Math.max(1, r.width * dpr); cv.height = Math.max(1, r.height * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+function fit(t, x0, x1, z0, z1, pad = 30) {
+  const r = cv.getBoundingClientRect();
+  const s = Math.min((r.width - 2 * pad) / (x1 - x0), (r.height - 2 * pad) / (z1 - z0));
+  V[t] = { s, ox: r.width / 2 - s * (x0 + x1) / 2, oy: r.height / 2 + s * (z0 + z1) / 2 };
+}
+function bounds(t) {
+  const L = design.hull.loa, d = data;
+  const sheerMax = Math.max(...d.lines.deck_cl), Ymax = Math.max(...d.stations.map((s) => s.Y));
+  const zmin = Math.min(...d.lines.keel);
+  if (t === 'section' || t === 'body') return [-Ymax * 1.08, Ymax * 1.08, zmin - 0.08, sheerMax + 0.1];
+  if (t === 'profile') return [-0.4, L + 0.4, -design.keel.draft - 0.15, sheerMax + 0.5];
+  if (t === 'profile_all') return [-0.6, L + 0.6, -design.keel.draft - 0.2, sheerMax + design.rig.mast_height + 0.3];
+  if (t === 'plan') return [-0.4, L + 0.4, -Ymax * 1.1, Ymax * 1.1];
+}
+function ensureFit(t) { if (!V[t]) { const b = bounds(t); fit(t, ...b); } }
+
+function gridLines(v) {
+  const r = cv.getBoundingClientRect();
+  const step = units === 'imperial' ? 0.3048 : 0.5;
+  let st = step; while (st * v.s < 22) st *= 2; while (st * v.s > 140) st /= 2;
+  const [x0, z1] = S2W(v, 0, 0), [x1, z0] = S2W(v, r.width, r.height);
+  ctx.strokeStyle = '#efece6'; ctx.lineWidth = 1; ctx.beginPath();
+  for (let x = Math.ceil(x0 / st) * st; x < x1; x += st) { const X = W2S(v, x, 0)[0]; ctx.moveTo(X, 0); ctx.lineTo(X, r.height); }
+  for (let z = Math.ceil(z0 / st) * st; z < z1; z += st) { const Y = W2S(v, 0, z)[1]; ctx.moveTo(0, Y); ctx.lineTo(r.width, Y); }
+  ctx.stroke();
+  ctx.fillStyle = '#8a8f96'; ctx.font = '11px -apple-system, sans-serif';
+  ctx.fillText(`grid ${units === 'imperial' ? ftin(st) : st.toFixed(st < 0.1 ? 3 : 2) + ' m'}`, 8, r.height - 8);
+}
+function poly(v, pts, close, stroke, width = 1, dash = null, fill = null) {
+  if (pts.length < 2) return;
+  ctx.beginPath();
+  pts.forEach(([x, z], i) => { const [X, Y] = W2S(v, x, z); i ? ctx.lineTo(X, Y) : ctx.moveTo(X, Y); });
+  if (close) ctx.closePath();
+  if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+  if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = width; ctx.setLineDash(dash || []); ctx.stroke(); ctx.setLineDash([]); }
+}
+const pairs = (flat) => { const o = []; for (let i = 0; i < flat.length; i += 2) o.push([flat[i], flat[i + 1]]); return o; };
+function hline(v, z, color, dash) { const r = cv.getBoundingClientRect(); const Y = W2S(v, 0, z)[1]; ctx.strokeStyle = color; ctx.setLineDash(dash || []); ctx.beginPath(); ctx.moveTo(0, Y); ctx.lineTo(r.width, Y); ctx.stroke(); ctx.setLineDash([]); }
+function vline(v, x, color, dash) { const r = cv.getBoundingClientRect(); const X = W2S(v, x, 0)[0]; ctx.strokeStyle = color; ctx.setLineDash(dash || []); ctx.beginPath(); ctx.moveTo(X, 0); ctx.lineTo(X, r.height); ctx.stroke(); ctx.setLineDash([]); }
+function dot(v, x, z, r, fill, stroke) { const [X, Y] = W2S(v, x, z); ctx.beginPath(); ctx.arc(X, Y, r, 0, Math.PI * 2); if (fill) { ctx.fillStyle = fill; ctx.fill(); } if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = 1.5; ctx.stroke(); } }
+function label(v, x, z, text, color = '#555', dx = 4, dy = -4) { const [X, Y] = W2S(v, x, z); ctx.fillStyle = color; ctx.font = '11px -apple-system, sans-serif'; ctx.fillText(text, X + dx, Y + dy); }
+
+function sectionPts(st) {
+  const c = pairs(st.curve);
+  return { stbd: c, port: c.map(([y, z]) => [-y, z]) };
+}
+function draw2D() {
+  if (!data) return;
+  const r = cv.getBoundingClientRect();
+  ctx.clearRect(0, 0, r.width, r.height);
+  ensureFit(tab);
+  const v = V[tab];
+  gridLines(v);
+  if (tab === 'section') drawSection(v);
+  else if (tab === 'profile') drawProfile(v);
+  else if (tab === 'plan') drawPlan(v);
+  else drawBody(v);
+}
+
+function drawSection(v) {
+  const st = data.stations[sel];
+  hline(v, 0, '#2f7fb5'); vline(v, 0, '#c8c3b8', [4, 4]);
+  data.stations.forEach((o, i) => {
+    if (i === sel) return;
+    const { stbd, port } = sectionPts(o), near = Math.abs(i - sel) === 1;
+    poly(v, port, false, near ? '#b7b2a8' : '#e3dfd7', 1); poly(v, stbd, false, near ? '#b7b2a8' : '#e3dfd7', 1);
+  });
+  const { stbd, port } = sectionPts(st);
+  const deck = []; for (let q = -1; q <= 1.0001; q += 0.05) deck.push([st.Y * q, st.zs + st.crown * (1 - q * q)]);
+  poly(v, [...port.slice().reverse(), ...stbd.slice(1), ...deck.slice().reverse()], true, null, 1, null, 'rgba(140,74,43,0.08)');
+  poly(v, port, false, '#1d232b', 2); poly(v, stbd, false, '#1d232b', 2); poly(v, deck, false, '#8a6d3b', 1.2, [5, 4]);
+  const P = pairs(st.pts), B = pairs(st.base);
+  for (let j = 0; j < 6; j++) {
+    const [y, z] = P[j];
+    if (j === 0 || j === 5) { const [X, Y] = W2S(v, y, z); ctx.fillStyle = '#6b7280'; ctx.fillRect(X - 4, Y - 4, 8, 8); continue; }
+    const [du, dv] = st.d[j - 1];
+    if (Math.abs(du) + Math.abs(dv) > 1e-4) {
+      const by = B[j][0] * st.Y, bz = st.zk + B[j][1] * st.D;
+      dot(v, by, bz, 3.5, null, '#c9a27f'); poly(v, [[by, bz], [y, z]], false, '#c9a27f', 1, [2, 3]);
+    }
+    dot(v, y, z, drag && drag.j === j ? 7 : 6, '#ff7a1a', '#7a2d05');
+    dot(v, -y, z, 3, '#ffb27a');
+    label(v, y, z, `P${j}`, '#7a2d05', 8, -6);
+  }
+  label(v, -st.Y, 0, 'DWL', '#2f7fb5', -2, -5);
+  const r = cv.getBoundingClientRect();
+  ctx.fillStyle = '#1d232b'; ctx.font = '600 13px -apple-system, sans-serif';
+  ctx.fillText(`Frame ${sel} · ${fmtLen(st.x)} from transom (${(st.pos * 100).toFixed(1)}% LOA)`, 12, 20);
+  ctx.font = '11px -apple-system, sans-serif'; ctx.fillStyle = '#6b7280';
+  ctx.fillText('Looking forward: port on the left. Grey = other frames.', 12, 36);
+}
+
+function sketchTransform() {
+  const s = design.sketch, k = sketchImg.naturalWidth / s.ref_width;
+  const [ax, ay] = s.transom_px, [bx, by] = s.bow_px;
+  const qx = bx - ax, qz = -(by - ay), lp = Math.hypot(qx, qz), th = Math.atan2(qz, qx);
+  const Lt = s.stretch_to_loa ? design.hull.loa : s.sketch_loa, sc = Lt / lp;
+  const c = Math.cos(-th), sn = Math.sin(-th);
+  // design = sc * R(-th) * (q - qA),  q = (px, -py)
+  // x = sc*(c*(px-ax) - sn*(-(py-ay)));  z = sc*(sn*(px-ax) + c*(-(py-ay)))
+  return { k, a: sc * c, b: sc * sn, cc: sc * sn, d: -sc * c, ax, ay, nx: s.nudge_x, nz: s.nudge_z };
+}
+function drawSketch(v) {
+  const s = design.sketch;
+  if (!s.show || !sketchImg.complete || !sketchImg.naturalWidth) return;
+  const T = sketchTransform(), dpr = window.devicePixelRatio;
+  ctx.save();
+  ctx.globalAlpha = s.opacity;
+  // screen = W2S(design(pixel)); compose affine
+  // x = a*(px-ax) + cc*(py-ay) + nx ; z = b*(px-ax) + d*(py-ay) + nz   (with b = sc*sn, cc = sc*sn, d = -sc*c)
+  const a = T.a, cc = T.cc, b = T.b, d = T.d;
+  const X = (px, py) => v.ox + v.s * (a * (px - T.ax) + cc * (py - T.ay) + T.nx);
+  const Y = (px, py) => v.oy - v.s * (b * (px - T.ax) + d * (py - T.ay) + T.nz);
+  const e = X(0, 0), f = Y(0, 0);
+  ctx.setTransform(dpr * (X(1, 0) - e), dpr * (Y(1, 0) - f), dpr * (X(0, 1) - e), dpr * (Y(0, 1) - f), dpr * e, dpr * f);
+  ctx.scale(1 / T.k, 1 / T.k);
+  ctx.drawImage(sketchImg, 0, 0);
+  ctx.restore();
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+function projFill(v, part, axisA, axisB, fill) {
+  // fill each projected triangle on its own: front and back faces would cancel in one path
+  const p = part.pos, idx = part.idx; ctx.fillStyle = fill; ctx.strokeStyle = fill; ctx.lineWidth = 0.5;
+  for (let i = 0; i < idx.length; i += 3) {
+    ctx.beginPath();
+    for (let k = 0; k < 3; k++) { const n = idx[i + k] * 3; const [X, Y] = W2S(v, p[n + axisA], p[n + axisB]); k ? ctx.lineTo(X, Y) : ctx.moveTo(X, Y); }
+    ctx.closePath(); ctx.fill(); ctx.stroke();
+  }
+}
+function drawProfile(v) {
+  drawSketch(v);
+  const l = data.lines, x = l.x, L = design.hull.loa;
+  hline(v, 0, '#2f7fb5');
+  const keel = x.map((xi, i) => [xi, l.keel[i]]), sheer = x.map((xi, i) => [xi, l.sheer[i]]), dcl = x.map((xi, i) => [xi, l.deck_cl[i]]);
+  poly(v, [...keel, ...dcl.slice().reverse()], true, null, 1, null, 'rgba(140,74,43,0.05)');
+  l.buttocks.forEach((b) => poly(v, x.map((xi, i) => b.z[i] == null ? null : [xi, b.z[i]]).filter(Boolean), false, '#b9a48a', 1, [5, 4]));
+  data.stations.forEach((st, i) => {
+    poly(v, [[st.x, st.zk], [st.x, st.zs + st.crown]], false, i === sel ? '#ff7a1a' : '#cfc7b8', i === sel ? 2 : 1);
+    label(v, st.x, st.zs + st.crown, `${i}`, i === sel ? '#c2410c' : '#9a9384', -3, -6);
+  });
+  poly(v, keel, false, '#1d232b', 2); poly(v, sheer, false, '#1d232b', 1.6); poly(v, dcl, false, '#8a6d3b', 1, [5, 4]);
+  poly(v, [keel[0], dcl[0]], false, '#1d232b', 2); poly(v, [keel[keel.length - 1], dcl[dcl.length - 1]], false, '#1d232b', 2);
+  // appendages + spars drawn opaque off-screen, then laid over at 70% so the sketch shows through
+  const main = ctx; ctx = offCtx();
+  projFill(v, data.parts.keel_fin, 0, 2, '#2a2e33');
+  projFill(v, data.parts.keel_bulb, 0, 2, '#5b6066');
+  projFill(v, data.parts.rudder, 0, 2, '#2a2e33');
+  projFill(v, data.parts.mast, 0, 2, '#1a1c1f');
+  projFill(v, data.parts.boom, 0, 2, '#1a1c1f');
+  ctx = main; ctx.save(); ctx.globalAlpha = 0.7; ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(off, 0, 0); ctx.restore();
+  if (design.rig.show_sails !== false && $('#showSails').checked) Object.values(data.sails).forEach((s) => poly(v, s.map((p) => [p[0], p[2]]), true, '#9aa3ad', 1, null, 'rgba(160,175,190,0.12)'));
+  poly(v, data.rig_lines.forestay.map((p) => [p[0], p[2]]), false, '#555', 1);
+  const b = data.balance;
+  dot(v, b.ce_x, b.ce_z, 5, '#fff', '#0f5e8c'); label(v, b.ce_x, b.ce_z, 'CE', '#0f5e8c', 8, 4);
+  dot(v, b.clr_x, b.clr_z, 5, '#fff', '#c2410c'); label(v, b.clr_x, b.clr_z, 'CLR', '#c2410c', 8, 4);
+  label(v, -0.3, 0, 'DWL', '#2f7fb5', 0, -5);
+  ctx.fillStyle = '#1d232b'; ctx.font = '600 13px -apple-system, sans-serif';
+  ctx.fillText(`Profile · LOA ${fmtLen(L)} · dashed = buttocks`, 12, 20);
+}
+function drawPlan(v) {
+  const l = data.lines, x = l.x;
+  vline(v, 0, '#eee'); hline(v, 0, '#c8c3b8', [4, 4]);
+  const hb = x.map((xi, i) => [xi, l.half_beam[i]]);
+  poly(v, [...hb, ...hb.slice().reverse().map(([a, b]) => [a, -b])], true, '#1d232b', 1.8, null, 'rgba(216,195,154,0.25)');
+  l.waterlines.forEach((w) => {
+    const pts = x.map((xi, i) => w.y[i] == null ? null : [xi, -w.y[i]]).filter(Boolean);
+    poly(v, pts, false, w.z === 0 ? '#2f7fb5' : '#9ec2dc', w.z === 0 ? 1.8 : 1, w.z === 0 ? null : [5, 4]);
+  });
+  data.stations.forEach((st, i) => poly(v, [[st.x, -st.Y], [st.x, st.Y]], false, i === sel ? '#ff7a1a' : '#cfc7b8', i === sel ? 2 : 1));
+  const k = design.keel, r = design.rudder, m = design.rig;
+  poly(v, [[k.pos + k.root_chord * 0.25, 0], [k.pos - k.root_chord * 0.75, 0]], false, '#24282d', 5);
+  poly(v, [[r.pos + r.root_chord * r.balance, 0], [r.pos - r.root_chord * (1 - r.balance), 0]], false, '#24282d', 4);
+  dot(v, m.mast_pos, 0, 5, '#1a1c1f');
+  label(v, m.mast_pos, 0, 'mast', '#333', 7, -7); label(v, k.pos, 0, 'keel', '#333', -12, 16); label(v, r.pos, 0, 'rudder', '#333', -16, 16);
+  ctx.fillStyle = '#1d232b'; ctx.font = '600 13px -apple-system, sans-serif';
+  ctx.fillText('Plan · deck outline (both sides) · waterlines on the lower half (blue = DWL)', 12, 20);
+}
+function drawBody(v) {
+  hline(v, 0, '#2f7fb5'); vline(v, 0, '#c8c3b8');
+  const l = data.lines;
+  l.waterlines.forEach((w) => w.z !== 0 && hline(v, w.z, '#e1eef7', [3, 4]));
+  data.stations.forEach((st, i) => {
+    const c = pairs(st.curve), fwd = st.pos >= 0.5;
+    const pts = fwd ? c : c.map(([y, z]) => [-y, z]);
+    poly(v, pts, false, i === sel ? '#ff7a1a' : '#1d232b', i === sel ? 2.2 : 1.1);
+    const e = pts[pts.length - 1]; label(v, e[0], e[1], `${i}`, '#888', fwd ? 4 : -12, -3);
+  });
+  ctx.fillStyle = '#1d232b'; ctx.font = '600 13px -apple-system, sans-serif';
+  ctx.fillText('Body plan · aft frames left, forward frames right', 12, 20);
+}
+
+// ---- 2D interaction
+let drag = null, pan = null;
+function mouseW(e) { const r = cv.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; }
+cv.addEventListener('wheel', (e) => {
+  e.preventDefault(); const v = V[tab]; if (!v) return;
+  const [X, Y] = mouseW(e), f = Math.exp(-e.deltaY * 0.0015);
+  v.ox = X - (X - v.ox) * f; v.oy = Y - (Y - v.oy) * f; v.s *= f; draw2D();
+}, { passive: false });
+cv.addEventListener('pointerdown', (e) => {
+  cv.setPointerCapture?.(e.pointerId);
+  const v = V[tab]; if (!v || !data) return;
+  const [X, Y] = mouseW(e);
+  if (tab === 'section' && e.button === 0) {
+    const P = pairs(data.stations[sel].pts);
+    for (let j = 1; j <= 4; j++) for (const sgn of [1, -1]) {
+      const [sx, sy] = W2S(v, sgn * P[j][0], P[j][1]);
+      if (Math.hypot(sx - X, sy - Y) < 10) { drag = { j }; return; }
+    }
+  }
+  pan = { X, Y, ox: v.ox, oy: v.oy, moved: false };
+});
+window.addEventListener('pointermove', (e) => {
+  const v = V[tab]; if (!v) return;
+  const [X, Y] = mouseW(e);
+  if (drag) {
+    const st = data.stations[sel], [y, z] = S2W(v, X, Y);
+    const B = pairs(st.base)[drag.j];
+    const u = Math.max(0, Math.abs(y)) / st.Y, w = (z - st.zk) / st.D;
+    const dd = [+(u - B[0]).toFixed(5), +(w - B[1]).toFixed(5)];
+    design.stations[sel].d[drag.j - 1] = dd; st.d[drag.j - 1] = dd;
+    st.pts[2 * drag.j] = Math.abs(y); st.pts[2 * drag.j + 1] = z;
+    draw2D(); scheduleBuild(); return;
+  }
+  if (pan) {
+    if (Math.hypot(X - pan.X, Y - pan.Y) > 3) pan.moved = true;
+    v.ox = pan.ox + X - pan.X; v.oy = pan.oy + Y - pan.Y; draw2D();
+  }
+});
+window.addEventListener('pointerup', (e) => {
+  if (drag) { drag = null; commit(); renderSide(); return; }
+  if (pan && !pan.moved && (tab === 'profile' || tab === 'plan' || tab === 'body')) pickStation(e);
+  pan = null;
+});
+function pickStation(e) {
+  const v = V[tab], [X, Y] = mouseW(e); let best = -1, bd = 8;
+  data.stations.forEach((st, i) => {
+    if (tab === 'body') {
+      const fwd = st.pos >= 0.5;
+      pairs(st.curve).forEach(([y, z]) => { const [sx, sy] = W2S(v, fwd ? y : -y, z); const dd = Math.hypot(sx - X, sy - Y); if (dd < bd) { bd = dd; best = i; } });
+    } else { const dd = Math.abs(W2S(v, st.x, 0)[0] - X); if (dd < bd) { bd = dd; best = i; } }
+  });
+  if (best >= 0) selectStation(best);
+}
+function selectStation(i) { sel = Math.max(0, Math.min(design.stations.length - 1, i)); build3D(); draw2D(); renderSide(); }
+
+// ---- side panel
+function renderSide() {
+  const side = $('#side2d');
+  if (!data) return;
+  if (tab === 'section' || tab === 'body') {
+    const st = data.stations[sel], ds = design.stations[sel], n = design.stations.length;
+    const P = pairs(st.pts), end = sel === 0 || sel === n - 1;
+    side.innerHTML = `<h4>Frame</h4>
+      <div class="row"><button id="fPrev">◀</button><select id="fSel">${design.stations.map((s, i) => `<option value="${i}" ${i === sel ? 'selected' : ''}>Frame ${i} · ${(s.pos * 100).toFixed(1)}%</option>`).join('')}</select><button id="fNext">▶</button></div>
+      <div class="row">At <input id="fPos" value="${esc(fmtLen(st.x))}" ${end ? 'disabled' : ''} style="width:100px"> from transom</div>
+      <table><tr><th></th><th>half-breadth</th><th>height</th></tr>
+      ${P.map(([y, z], j) => `<tr><td>P${j}</td>${j === 0 || j === 5
+        ? `<td>${fmtLen(y)}</td><td>${fmtLen(z)}</td>`
+        : `<td><input data-j="${j}" data-a="0" value="${esc(fmtLen(y))}"></td><td><input data-j="${j}" data-a="1" value="${esc(fmtLen(z))}"></td>`}</tr>`).join('')}
+      </table>
+      <div class="muted">P0 is set by the rocker line and P5 by the sheer and beam. Drag the orange points or type values. Heights are from the DWL.</div>
+      <h4 style="margin-top:10px">Frames</h4>
+      <div class="row"><button id="fReset">Reset this frame</button><button id="fDel" ${end ? 'disabled' : ''}>Delete</button></div>
+      <div class="row">Add at <input id="fAddPos" placeholder="${esc(units === 'imperial' ? "e.g. 7' 6\"" : 'e.g. 2.3')}" style="width:90px"><button id="fAdd">Add</button></div>
+      <div class="row"><button id="fMid" title="Insert a frame halfway between every pair">Add midway frames</button></div>
+      <div class="row"><button id="fResetAll">Reset all frame edits</button></div>
+      <div class="muted">Edits are stored relative to the slider shape, so they move with LOA and beam changes, and blend smoothly into the neighbouring frames. ← → keys change frame.</div>`;
+    $('#fPrev').onclick = () => selectStation(sel - 1);
+    $('#fNext').onclick = () => selectStation(sel + 1);
+    $('#fSel').onchange = (e) => selectStation(+e.target.value);
+    $('#fPos').onchange = (e) => {
+      const x = parseLen(e.target.value), L = design.hull.loa;
+      const lo = design.stations[sel - 1].pos, hi = design.stations[sel + 1].pos, p = x / L;
+      if (isNaN(x) || p <= lo + 1e-4 || p >= hi - 1e-4) { toast('A frame has to stay between its neighbours. Add a new frame instead.'); renderSide(); return; }
+      ds.pos = +p.toFixed(6); commit(); scheduleBuild();
+    };
+    side.querySelectorAll('td input').forEach((inp) => inp.onchange = () => {
+      const j = +inp.dataset.j, a = +inp.dataset.a, val = parseLen(inp.value);
+      if (isNaN(val)) { toast('Could not read that value'); renderSide(); return; }
+      const B = pairs(st.base)[j], cur = P[j].slice(); cur[a] = val;
+      ds.d[j - 1] = [cur[0] / st.Y - B[0], (cur[1] - st.zk) / st.D - B[1]];
+      commit(); scheduleBuild();
+    });
+    $('#fReset').onclick = () => { ds.d = [[0, 0], [0, 0], [0, 0], [0, 0]]; commit(); scheduleBuild(); };
+    $('#fResetAll').onclick = () => { design.stations.forEach((s) => s.d = [[0, 0], [0, 0], [0, 0], [0, 0]]); commit(); scheduleBuild(); };
+    if (!end) $('#fDel').onclick = () => { design.stations.splice(sel, 1); sel = Math.min(sel, design.stations.length - 1); commit(); scheduleBuild(); };
+    $('#fAdd').onclick = () => { const x = parseLen($('#fAddPos').value); if (isNaN(x)) { toast('Type a distance from the transom'); return; } addStation(x / design.hull.loa); };
+    $('#fMid').onclick = () => {
+      const S = design.stations, out = [];
+      for (let i = 0; i < S.length; i++) { out.push(S[i]); if (i < S.length - 1) out.push(interpStation(S[i], S[i + 1], (S[i].pos + S[i + 1].pos) / 2)); }
+      design.stations = out; sel *= 2; commit(); scheduleBuild();
+    };
+  } else if (tab === 'profile') {
+    const s = design.sketch;
+    side.innerHTML = `<h4>Sketch overlay</h4>
+      <div class="row"><label><input type="checkbox" id="skShow" ${s.show ? 'checked' : ''}> Show sketch</label></div>
+      <div class="row">Opacity <input type="range" id="skOp" min="0.05" max="1" step="0.05" value="${s.opacity}"></div>
+      <div class="row"><label><input type="checkbox" id="skStretch" ${s.stretch_to_loa ? 'checked' : ''}> Scale sketch with LOA</label></div>
+      <div class="row">Nudge fore/aft <input id="skNx" value="${esc(fmtLen(s.nudge_x))}" style="width:80px"></div>
+      <div class="row">Nudge up/down <input id="skNz" value="${esc(fmtLen(s.nudge_z))}" style="width:80px"></div>
+      <div class="muted">The sketch is pinned at the transom on its waterline and at the bow. With scaling on it stretches to the current LOA so you can compare proportions; off, it stays at 32'.</div>
+      <h4 style="margin-top:10px">View</h4>
+      <div class="row"><button id="fitHull">Fit hull</button><button id="fitAll">Fit with rig</button></div>
+      <div class="muted">Click a frame line to select it. Scroll to zoom, drag to pan.</div>`;
+    const upd = () => { commit(); draw2D(); };
+    $('#skShow').onchange = (e) => { s.show = e.target.checked; upd(); };
+    $('#skOp').oninput = (e) => { s.opacity = +e.target.value; draw2D(); };
+    $('#skOp').onchange = upd;
+    $('#skStretch').onchange = (e) => { s.stretch_to_loa = e.target.checked; upd(); };
+    $('#skNx').onchange = (e) => { const x = parseLen(e.target.value); if (!isNaN(x)) s.nudge_x = x; upd(); renderSide(); };
+    $('#skNz').onchange = (e) => { const x = parseLen(e.target.value); if (!isNaN(x)) s.nudge_z = x; upd(); renderSide(); };
+    $('#fitHull').onclick = () => { fit('profile', ...bounds('profile')); draw2D(); };
+    $('#fitAll').onclick = () => { fit('profile', ...bounds('profile_all')); draw2D(); };
+  } else {
+    side.innerHTML = `<h4>Plan</h4><div class="muted">Deck outline in black, design waterline in blue, other waterlines dashed every ${units === 'imperial' ? '≈4"' : '10 cm'} (−10 cm to +30 cm). Click a frame to select it.</div>`;
+  }
+}
+function interpStation(a, b, p) {
+  const f = (p - a.pos) / (b.pos - a.pos);
+  return { pos: +p.toFixed(6), d: a.d.map((da, k) => [da[0] + f * (b.d[k][0] - da[0]), da[1] + f * (b.d[k][1] - da[1])]) };
+}
+function addStation(p) {
+  const S = design.stations;
+  if (!(p > 0 && p < 1)) { toast('That is outside the hull'); return; }
+  let i = S.findIndex((s) => s.pos > p);
+  if (Math.abs(S[i].pos - p) < 1e-4 || Math.abs(S[i - 1].pos - p) < 1e-4) { toast('There is already a frame there'); return; }
+  S.splice(i, 0, interpStation(S[i - 1], S[i], p)); sel = i; commit(); scheduleBuild();
+}
+
+// tabs + splitter
+document.querySelectorAll('#tabs button').forEach((b) => b.addEventListener('click', () => {
+  document.querySelectorAll('#tabs button').forEach((x) => x.classList.toggle('on', x === b));
+  tab = b.dataset.t;
+  $('#hint2d').textContent = tab === 'section' ? 'Drag orange points · scroll to zoom · drag background to pan' : 'Scroll to zoom · drag to pan · click a frame to select';
+  draw2D(); renderSide();
+}));
+$('#hint2d').textContent = 'Drag orange points · scroll to zoom · drag background to pan';
+(() => {
+  let s = null;
+  $('#split').addEventListener('mousedown', (e) => { s = { y: e.clientY, h: v3.getBoundingClientRect().height }; e.preventDefault(); });
+  window.addEventListener('mousemove', (e) => { if (!s) return; v3.style.flex = `0 0 ${Math.max(120, s.h + e.clientY - s.y)}px`; onResize(); });
+  window.addEventListener('mouseup', () => { s = null; });
+})();
+function onResize() { resize3D(); size2D(); Object.keys(V).forEach((k) => delete V[k]); draw2D(); }
+window.addEventListener('resize', onResize);
+
+// ------------------------------------------------------------------ data arrival
+let firstView = true;
+function onData() {
+  build3D();
+  if (firstView) { setView('iso'); firstView = false; }
+  updateReadout(); draw2D();
+  if (!drag) renderSide();
+}
+
+// ------------------------------------------------------------------ toolbar
+// Saved designs live in this browser (localStorage); files can be downloaded and opened.
+const LIB = 'boatbuilder.designs';
+const library = () => { try { return JSON.parse(localStorage.getItem(LIB)) || {}; } catch { return {}; } };
+const safeName = (n) => (n || '').replace(/[^A-Za-z0-9_\- ]/g, '').trim().replace(/ +/g, '-') || 'untitled';
+function refreshDesignList() {
+  const names = Object.keys(library()).sort();
+  $('#loadSel').innerHTML = '<option value="">Open…</option>' +
+    (names.length ? `<optgroup label="Saved in this browser">${names.map((n) => `<option value="lib:${esc(n)}">${esc(n)}</option>`).join('')}</optgroup>` : '') +
+    '<option value="__file">Open a design file…</option><option value="__default">Baseline from the sketch (fresh)</option>';
+}
+function openDesign(d, label) {
+  design = normalise(d); sel = Math.min(5, design.stations.length - 1);
+  Object.keys(V).forEach((k) => delete V[k]); firstView = true;
+  commit(); afterDesignChange(); toast(`Opened ${label || design.name}`);
+}
+const fileIn = Object.assign(document.createElement('input'), { type: 'file', accept: '.json,application/json' });
+fileIn.addEventListener('change', async () => {
+  const f = fileIn.files[0]; fileIn.value = ''; if (!f) return;
+  try { openDesign(JSON.parse(await f.text()), f.name); } catch (e) { toast('That file is not a design file'); }
+});
+$('#loadSel').addEventListener('change', (e) => {
+  const n = e.target.value; e.target.value = ''; if (!n) return;
+  if (n === '__file') return fileIn.click();
+  if (n === '__default') return openDesign(DEFAULT_DESIGN, 'the baseline from the sketch');
+  const d = library()[n.slice(4)]; if (d) openDesign(d);
+});
+function save() {
+  design.name = safeName($('#designName').value);
+  $('#designName').value = design.name;
+  const lib = library(); lib[design.name] = design;
+  try { localStorage.setItem(LIB, JSON.stringify(lib)); } catch { toast('Browser storage is full. Download the design file instead.'); return; }
+  commit(); refreshDesignList(); toast(`Saved "${design.name}" in this browser`);
+}
+$('#saveBtn').addEventListener('click', save);
+$('#designName').addEventListener('change', () => { design.name = safeName($('#designName').value); commit(); });
+$('#undoBtn').addEventListener('click', undo);
+$('#redoBtn').addEventListener('click', redo);
+document.querySelectorAll('#unitSeg button').forEach((b) => {
+  b.classList.toggle('on', b.dataset.u === units);
+  b.addEventListener('click', () => {
+    units = b.dataset.u; localStorage.setItem('boatbuilder.units', units);
+    document.querySelectorAll('#unitSeg button').forEach((x) => x.classList.toggle('on', x === b));
+    refreshParams(); updateReadout(); draw2D(); renderSide();
+  });
+});
+$('#exportBtn').addEventListener('click', () => $('#exportDlg').classList.toggle('hidden'));
+$('#exCancel').addEventListener('click', () => $('#exportDlg').classList.add('hidden'));
+const stamp = () => { const d = new Date(), z = (n) => String(n).padStart(2, '0'); return `${d.getFullYear()}${z(d.getMonth() + 1)}${z(d.getDate())}-${z(d.getHours())}${z(d.getMinutes())}`; };
+document.querySelectorAll('#exportDlg [data-fmt]').forEach((btn) => btn.addEventListener('click', async () => {
+  const fmt = btn.dataset.fmt, base = `${safeName(design.name)}_${stamp()}`;
+  try {
+    if (fmt === 'stl') download(makeSTL(data), `${base}.stl`);
+    if (fmt === 'csv') download(makeOffsetsCSV(normalise(design)), `${base}_offsets.csv`);
+    if (fmt === 'json') download(makeJSON(normalise(design)), `${safeName(design.name)}.json`);
+    if (fmt === 'step') {
+      btn.disabled = true; status('Loading the CAD engine (first time only)…');
+      const { exportStep } = await import('./engine/step.js');
+      const problems = [];
+      const out = await exportStep(normalise(design), (m) => problems.push(m));
+      download(new Blob([out.text], { type: 'application/step' }), `${base}.step`);
+      status('');
+      if (problems.length) toast('STEP saved with warnings: ' + problems.join('; '), 6000);
+    }
+  } catch (e) { console.error(e); status(''); toast('Export failed: ' + (e.message || e), 6000); }
+  btn.disabled = false;
+}));
+window.addEventListener('keydown', (e) => {
+  const typing = ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName);
+  if (e.metaKey && e.key.toLowerCase() === 'z') { if (typing) return; e.preventDefault(); e.shiftKey ? redo() : undo(); }
+  else if (e.metaKey && e.key.toLowerCase() === 's') { e.preventDefault(); save(); }
+  else if (!typing && (tab === 'section' || tab === 'body') && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) selectStation(sel + (e.key === 'ArrowRight' ? 1 : -1));
+});
+
+// ------------------------------------------------------------------ start
+(function start() {
+  buildParams();
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem('boatbuilder.autosave')); } catch { saved = null; }
+  design = normalise(saved || DEFAULT_DESIGN);
+  commit(); refreshParams(); $('#designName').value = design.name || '';
+  onResize(); updateUndo(); refreshDesignList();
+  scheduleBuild();
+  const ht = (location.hash.match(/tab=(\w+)/) || [])[1];
+  if (ht) document.querySelector(`#tabs button[data-t=${ht}]`)?.click();
+})();
+
+// debug hook (read-only helpers for automated checks)
+window.__boat = {
+  get design() { return design; }, get data() { return data; }, get sel() { return sel; },
+  pointScreen(j) { const v = V[tab], st = data.stations[sel], P = pairs(st.pts)[j], r = cv.getBoundingClientRect(); const [X, Y] = W2S(v, P[0], P[1]); return [r.left + X, r.top + Y]; },
+};

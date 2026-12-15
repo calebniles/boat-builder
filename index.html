@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Boat Builder</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="style.css">
+<script type="importmap">{"imports": {"three": "./vendor/three.module.js", "three/addons/": "./vendor/"}}</script>
+</head>
+<body>
+<header id="bar">
+  <div class="brand">Boat Builder</div>
+  <label class="name">Design <input id="designName" spellcheck="false"></label>
+  <select id="loadSel" title="Open a saved design"><option value="">Open…</option></select>
+  <button id="saveBtn" title="Save in this browser under the design name (⌘S)">Save</button>
+  <span class="sep"></span>
+  <button id="undoBtn" title="Undo (⌘Z)">Undo</button>
+  <button id="redoBtn" title="Redo (⇧⌘Z)">Redo</button>
+  <span class="sep"></span>
+  <div class="seg" id="unitSeg"><button data-u="imperial" class="on">ft / in</button><button data-u="metric">metres</button></div>
+  <span class="grow"></span>
+  <span id="status"></span>
+  <button id="exportBtn" class="primary" title="STEP, STL, offsets CSV and design file">Export…</button>
+</header>
+
+<main>
+  <aside id="params"></aside>
+  <section id="work">
+    <div id="view3d">
+      <div id="viewBtns">
+        <button data-v="iso">3D</button><button data-v="profile">Profile</button><button data-v="plan">Plan</button><button data-v="bow">Bow</button><button data-v="stern">Stern</button>
+        <span class="sep"></span>
+        <label><input type="checkbox" id="showSails" checked> Sails</label>
+        <label><input type="checkbox" id="showWater" checked> Water</label>
+        <label><input type="checkbox" id="showFrames" checked> Frames</label>
+      </div>
+      <div id="readout"></div>
+    </div>
+    <div id="split" title="Drag to resize"></div>
+    <div id="panel2d">
+      <div id="tabs">
+        <button data-t="section" class="on">Frame editor</button>
+        <button data-t="profile">Profile + sketch</button>
+        <button data-t="plan">Plan</button>
+        <button data-t="body">Body plan</button>
+        <span class="hint" id="hint2d"></span>
+      </div>
+      <div id="p2body">
+        <canvas id="c2d"></canvas>
+        <div id="side2d"></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div id="exportDlg" class="dlg hidden">
+  <h3>Export</h3>
+  <div class="exrow"><button data-fmt="step" class="primary">STEP</button><span>Hull solid, keel fin, bulb and rudder as smooth NURBS, in mm. Opens in Fusion, Rhino or SolidWorks.</span></div>
+  <div class="exrow"><button data-fmt="stl">STL</button><span>Mesh of the hull, deck and appendages, in mm, for 3D printing or quick viewing.</span></div>
+  <div class="exrow"><button data-fmt="csv">Offsets</button><span>Table of points at every frame (CSV), in metres and feet-inches.</span></div>
+  <div class="exrow"><button data-fmt="json">Design file</button><span>Save this design as a file you can open again with "Open a design file…".</span></div>
+  <p class="muted">Files go to your Downloads folder. The first STEP export loads a 7 MB CAD engine.</p>
+  <div class="row"><button id="exCancel">Close</button></div>
+</div>
+<div id="toast"></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>
