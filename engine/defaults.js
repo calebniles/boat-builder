@@ -59,6 +59,22 @@ export const DEFAULT_DESIGN = {
       { name: 'Safety gear, electronics, misc', mass: 40, at: 'cockpit' },
     ],
   },
+  // Strength checks (preliminary). Moduli E in GPa, strengths s in MPa (along the grain / fibre direction).
+  structure: {
+    category: 'C',            // ISO design category: coastal day sailing
+    fos: { panels: 2.0, keel: 3.0, rudder: 2.5, rig: 2.5 },
+    frame_spacing: 0.50,      // m
+    stringer_spacing: 0,      // m, 0 = no stringers
+    deck_beam_spacing: 0.45,  // m
+    materials: {
+      outer: { E: 9.5, s: 75 },          // mahogany
+      carbon: { E: 16, s: 180, vf: 0.5 }, // +/-45 carbon, in the panel's span direction
+      inner: { E: 7.7, s: 51 },          // western red cedar
+    },
+    keel: { attach: 'lifting', bearing_sep: 0.60, bolts: 8, bolt_d: 20, bolt_lever: 0.12, bolt_mat: '316', dyn: 1.0 },
+    rudder: { speed_kn: 12, cl: 1.0, bearing_gap: 0.05, D: 70, wall: 8, mat: 'carbon' },
+    rig: { factor: 1.5, cp_w: 50, cp_t: 8, pin: 14, mat: '316' },
+  },
   sketch: {
     image: 'sketch.jpg', ref_width: 1600, transom_px: [107.5, 767.0], bow_px: [1516.0, 751.8],
     sketch_loa: 32 * FT, stretch_to_loa: true, opacity: 0.5, show: true, nudge_x: 0.0, nudge_z: 0.0,

@@ -3,6 +3,7 @@ import { OrbitControls } from 'three/addons/OrbitControls.js';
 import { DEFAULT_DESIGN, normalise } from './engine/defaults.js';
 import { buildPayload, stability } from './engine/build.js';
 import { makeSTL, makeOffsetsCSV, makeJSON, download } from './engine/exporters.js';
+import { structureChecks, METALS } from './engine/structure.js';
 
 const $ = (s) => document.querySelector(s);
 const IN = 0.0254, LB = 0.45359237, FT2 = 0.09290304;
@@ -416,7 +417,7 @@ function sectionPts(st) {
   return { stbd: c, port: c.map(([y, z]) => [-y, z]) };
 }
 function draw2D() {
-  if (!data || tab === 'weights') return;
+  if (!data || tab === 'weights' || tab === 'strength') return;
   const r = cv.getBoundingClientRect();
   ctx.clearRect(0, 0, r.width, r.height);
   ensureFit(tab);
@@ -705,11 +706,12 @@ function addStation(p) {
 document.querySelectorAll('#tabs button').forEach((b) => b.addEventListener('click', () => {
   document.querySelectorAll('#tabs button').forEach((x) => x.classList.toggle('on', x === b));
   tab = b.dataset.t;
-  const w = tab === 'weights';
-  $('#c2d').classList.toggle('hidden', w); $('#side2d').classList.toggle('hidden', w); $('#wpane').classList.toggle('hidden', !w);
-  $('#hint2d').textContent = w ? 'Masses are estimates: edit any of them · stability assumes a watertight deck and cockpit'
+  const w = tab === 'weights' || tab === 'strength';
+  $('#c2d').classList.toggle('hidden', w); $('#side2d').classList.toggle('hidden', w);
+  $('#wpane').classList.toggle('hidden', tab !== 'weights'); $('#spane').classList.toggle('hidden', tab !== 'strength');
+  $('#hint2d').textContent = tab === 'strength' ? 'Preliminary checks: green = meets your target factor of safety' : w ? 'Masses are estimates: edit any of them · stability assumes a watertight deck and cockpit'
     : tab === 'section' ? 'Drag orange points · scroll to zoom · drag background to pan' : 'Scroll to zoom · drag to pan · click a frame to select';
-  if (w) renderWeights(true); else { size2D(); draw2D(); renderSide(); }
+  if (tab === 'weights') renderWeights(true); else if (tab === 'strength') renderStrength(true); else { size2D(); draw2D(); renderSide(); }
 }));
 $('#hint2d').textContent = 'Drag orange points · scroll to zoom · drag background to pan';
 (() => {
@@ -739,6 +741,12 @@ const parseLam = (kind, str) => {
 };
 const fmtAreal = (kgm2) => units === 'imperial' ? `${(kgm2 / LB * FT2).toFixed(2)} lb/ft²` : `${kgm2.toFixed(2)} kg/m²`;
 let stabTimer = null, stabCache = null;
+// stability is slower (~50-120 ms): compute it shortly after edits settle, once per build
+function needStability(then) {
+  if (stabCache) { then(); return; }
+  clearTimeout(stabTimer);
+  stabTimer = setTimeout(() => { if (!stabCache) stabCache = stability(data); then(); }, 120);
+}
 function renderWeights(full) {
   if (!data) return;
   const pane = $('#wpane'), W = data.weights, F = data.float, lam = design.laminate, wd = design.weights;
@@ -814,9 +822,7 @@ function renderWeights(full) {
   $('#wHead').textContent = `Weight estimate · ${wd.condition === 'sailing' ? 'sailing, with crew' : 'light ship'}`;
   $('#arHull').textContent = fmtAreal(W.areal.hull.total); $('#arDeck').textContent = fmtAreal(W.areal.deck.total);
   // stability is slower (~50-120 ms): run it shortly after edits settle
-  clearTimeout(stabTimer);
-  stabTimer = setTimeout(() => { stabCache = stability(data); drawGZ(); renderStabStats(); }, 120);
-  if (stabCache) { drawGZ(); renderStabStats(); }
+  needStability(() => { drawGZ(); renderStabStats(); });
 }
 function renderStabStats() {
   const S = stabCache, F = data.float; if (!S) return;
@@ -876,13 +882,98 @@ function gzHover(e) {
   drawGZ();
 }
 
+
+// ------------------------------------------------------------------ strength
+const mmFmt = (v) => units === 'imperial' ? `${(v / 25.4).toFixed(3)}"` : `${(+v).toFixed(1)} mm`;
+const mmParse = (str) => { const m = parseLen(units === 'imperial' && !/["']/.test(str) ? str + '"' : (units === 'metric' && !/m$/.test(str.trim()) ? str + ' mm' : str)); return m * 1000; };
+const fmtForce = (n) => units === 'imperial' ? `${Math.round(n / 4.44822).toLocaleString()} lbf` : `${(n / 1000).toFixed(1)} kN`;
+const fmtMoment = (nm) => units === 'imperial' ? `${Math.round(nm / 1.35582).toLocaleString()} ft·lbf` : `${(nm / 1000).toFixed(2)} kN·m`;
+const fmtPress = (kpa) => units === 'imperial' ? `${(kpa * 0.145038).toFixed(2)} psi` : `${kpa.toFixed(1)} kN/m²`;
+const fmtStress = (mpa) => units === 'imperial' ? `${Math.round(mpa * 145.038).toLocaleString()} psi` : `${mpa.toFixed(0)} MPa`;
+const metalOpts = (sel) => Object.entries(METALS).map(([k, m]) => `<option value="${k}" ${k === sel ? 'selected' : ''}>${m.name}</option>`).join('');
+const SFIELDS = [
+  ['Framing', [['frame_spacing', 'Frame spacing', 'm'], ['stringer_spacing', 'Stringer spacing (0 = none)', 'm'], ['deck_beam_spacing', 'Deck beam spacing', 'm']]],
+  ['Target factors of safety', [['fos.panels', 'Hull and deck panels', 'num'], ['fos.keel', 'Keel attachment', 'num'], ['fos.rudder', 'Rudder stock', 'num'], ['fos.rig', 'Chainplates', 'num']]],
+  ['Keel (90° knockdown)', [['keel.attach', 'Attachment', 'sel:lifting=Lifting keel in a trunk,bolted=Bolted fin'], ['keel.bearing_sep', 'Trunk bearing separation', 'm'],
+    ['keel.bolts', 'Number of keel bolts', 'num'], ['keel.bolt_d', 'Bolt diameter', 'mm'], ['keel.bolt_lever', 'Bolt lever arm', 'm'], ['keel.bolt_mat', 'Bolt material', 'metal'], ['keel.dyn', 'Load factor', 'num']]],
+  ['Rudder stock (full lift)', [['rudder.speed_kn', 'Design speed (knots)', 'num'], ['rudder.cl', 'Lift coefficient', 'num'], ['rudder.D', 'Stock outside diameter', 'mm'],
+    ['rudder.wall', 'Wall thickness (0 = solid)', 'mm'], ['rudder.mat', 'Material', 'metal'], ['rudder.bearing_gap', 'Hull to lower bearing', 'm']]],
+  ['Chainplates (max righting moment)', [['rig.factor', 'Rig load factor', 'num'], ['rig.cp_w', 'Plate width', 'mm'], ['rig.cp_t', 'Plate thickness', 'mm'], ['rig.pin', 'Pin hole diameter', 'mm'], ['rig.mat', 'Material', 'metal']]],
+  ['Materials (E in GPa, strength in MPa)', [['materials.outer.E', 'Mahogany E', 'num'], ['materials.outer.s', 'Mahogany strength', 'num'], ['materials.carbon.E', 'Carbon ±45 E', 'num'],
+    ['materials.carbon.s', 'Carbon ±45 strength', 'num'], ['materials.inner.E', 'Cedar E', 'num'], ['materials.inner.s', 'Cedar strength', 'num']]],
+];
+const sGet = (path) => path.split('.').reduce((o, k) => o[k], design.structure);
+const sSet = (path, v) => { const ks = path.split('.'), last = ks.pop(); ks.reduce((o, k) => o[k], design.structure)[last] = v; };
+function sFieldHTML([path, label, kind]) {
+  const v = sGet(path);
+  let input;
+  if (kind === 'metal') input = `<select data-s="${path}" data-k="sel">${metalOpts(v)}</select>`;
+  else if (kind.startsWith('sel:')) input = `<select data-s="${path}" data-k="sel">${kind.slice(4).split(',').map((o) => { const [a, b] = o.split('='); return `<option value="${a}" ${a === v ? 'selected' : ''}>${b}</option>`; }).join('')}</select>`;
+  else input = `<input data-s="${path}" data-k="${kind}" value="${esc(kind === 'm' ? fmtLen(v) : kind === 'mm' ? mmFmt(v) : v)}">`;
+  return `<span>${label}</span>${input}<span></span>`;
+}
+function renderStrength(full) {
+  if (!data) return;
+  const pane = $('#spane'), S = design.structure;
+  if (full || !pane.dataset.built) {
+    pane.dataset.built = '1';
+    pane.innerHTML = `<div class="col left">
+        <h4>Results</h4><div id="sres"></div>
+        <p class="muted">Preliminary sizing aid. Panel pressures follow the form of ISO 12215-5 (sailing mode, design category ${S.category}); panel checks cover pressure only, not impact, point loads or minimum-thickness rules. Keel, rudder and chainplate checks use the single load cases named above. Have a structural engineer or naval architect check the keel attachment, rudder and rig before building.</p>
+      </div>
+      <div class="col right">
+        <h4>Design category</h4>
+        <div class="grid2"><span>Category</span><select id="sCat">${['A', 'B', 'C', 'D'].map((c) => `<option ${c === S.category ? 'selected' : ''}>${c}</option>`).join('')}</select><span class="hd">C = coastal</span></div>
+        ${SFIELDS.map(([title, fields]) => `<h4>${title}</h4><div class="grid2">${fields.map(sFieldHTML).join('')}</div>`).join('')}
+      </div>`;
+    $('#sCat').onchange = (e) => { S.category = e.target.value; commit(); scheduleBuild(); setTimeout(() => renderStrength(true), 0); };
+    pane.querySelectorAll('[data-s]').forEach((el) => el.onchange = () => {
+      const path = el.dataset.s, k = el.dataset.k;
+      let v = k === 'sel' ? el.value : k === 'm' ? parseLen(el.value) : k === 'mm' ? mmParse(el.value) : parseFloat(el.value);
+      if (k !== 'sel' && (isNaN(v) || v < 0)) { toast('Could not read that value'); }
+      else { sSet(path, v); commit(); scheduleBuild(); }
+      if (k !== 'sel') el.value = k === 'm' ? fmtLen(sGet(path)) : k === 'mm' ? mmFmt(sGet(path)) : sGet(path);
+    });
+  }
+  needStability(renderStrengthResults);
+}
+function renderStrengthResults() {
+  if (tab !== 'strength') return;
+  const c = structureChecks(normalise(design), data, stabCache);
+  const status = (fos, target) => fos == null ? '<span class="muted">loads only</span>' : fos >= target ? '<span class="ok">OK</span>' : '<span class="bad">Below target</span>';
+  const fosTxt = (f) => f == null ? '—' : f >= 100 ? '>100' : f.toFixed(2);
+  const rows = [];
+  for (const p of c.panels) {
+    rows.push(`<tr><td>${p.name}</td><td>${fmtPress(p.P)}</td><td>${fmtStress(p.critical.sigma)} in ${p.critical.name}</td><td>${fosTxt(p.fos)}</td><td>${p.target}</td><td>${status(p.fos, p.target)}</td></tr>
+      <tr><td class="sm" colspan="6">Span ${fmtLen(p.b)} × ${p.l > 50 ? 'long' : fmtLen(p.l)}, k2 ${p.k2.toFixed(2)}, skin ${mmFmt(p.thickness)} (${mmFmt(p.carbon_mm)} carbon). ${p.note}.</td></tr>`);
+  }
+  const k = c.keel;
+  if (k.attach === 'bolted') {
+    rows.push(`<tr><td>Keel bolts</td><td>${fmtForce(k.Fb)} per bolt</td><td>${fmtStress(k.sigma)}</td><td>${fosTxt(k.fos)}</td><td>${k.target}</td><td>${status(k.fos, k.target)}</td></tr>
+      <tr><td class="sm" colspan="6">Keel horizontal (90° knockdown): root moment ${fmtMoment(k.Mroot)} from the ${fmtMass(design.keel.bulb_mass)} bulb ${fmtLen(k.dBulb)} below the root and the fin. ${k.nT} bolts in tension, lever arm ${fmtLen(design.structure.keel.bolt_lever)}. Factor of safety against bolt yield.</td></tr>`);
+  } else {
+    rows.push(`<tr><td>Keel trunk bearings</td><td>${fmtForce(k.Fbear)} each</td><td>—</td><td>—</td><td>${k.target}</td><td>${status(null)}</td></tr>
+      <tr><td class="sm" colspan="6">Keel horizontal (90° knockdown): root moment ${fmtMoment(k.Mroot)}. With bearings ${fmtLen(design.structure.keel.bearing_sep)} apart, the upper and lower trunk bearings each carry this load. Design the trunk, bearing blocks and hull floors for it at the target factor of safety.</td></tr>`);
+  }
+  const r = c.rudder;
+  rows.push(`<tr><td>Rudder stock</td><td>${fmtForce(r.F)} lift</td><td>${fmtStress(r.seq)}</td><td>${fosTxt(r.fos)}</td><td>${r.target}</td><td>${status(r.fos, r.target)}</td></tr>
+    <tr><td class="sm" colspan="6">Full lift (CL ${design.structure.rudder.cl}) at ${design.structure.rudder.speed_kn} knots on ${fmtArea(r.area)} of blade: bending ${fmtMoment(r.Mb)} at the lower bearing plus torque ${fmtMoment(r.Tq)}. Combined (von Mises) stress against ${METALS[design.structure.rudder.mat].name}.</td></tr>`);
+  const g = c.rig;
+  if (g.fos != null) rows.push(`<tr><td>Chainplates</td><td>${fmtForce(g.Tsh)} shroud</td><td>${fmtStress(g.sig)}</td><td>${fosTxt(g.fos)}</td><td>${g.target}</td><td>${status(g.fos, g.target)}</td></tr>
+    <tr><td class="sm" colspan="6">Maximum righting moment ${fmtMoment(g.RM)} ÷ chainplate offset ${fmtLen(g.yb)} × load factor ${design.structure.rig.factor}. Net section of the plate at the pin hole, against yield.</td></tr>`);
+  else rows.push('<tr><td>Chainplates</td><td colspan="5" class="sm">Working out the righting moment…</td></tr>');
+  $('#sres').innerHTML = `<table><thead><tr><th>Check</th><th>Load</th><th>Peak stress</th><th>Safety factor</th><th>Target</th><th>Status</th></tr></thead><tbody>${rows.join('')}</tbody></table>`;
+}
+
 // ------------------------------------------------------------------ data arrival
 let firstView = true;
 function onData() {
   build3D();
   if (firstView) { setView('iso'); firstView = false; }
   updateReadout();
+  stabCache = null;
   if (tab === 'weights') renderWeights(false);
+  else if (tab === 'strength') renderStrength(false);
   else { draw2D(); if (!drag) renderSide(); }
 }
 

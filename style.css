@@ -99,8 +99,8 @@ main { display: flex; height: calc(100% - 46px); }
 }
 
 /* weights & stability pane */
-#wpane { flex: 1; display: flex; gap: 14px; padding: 10px 12px; overflow: auto; min-width: 0; }
-#wpane.hidden { display: none; }
+#wpane, #spane { flex: 1; display: flex; gap: 14px; padding: 10px 12px; overflow: auto; min-width: 0; }
+#wpane.hidden, #spane.hidden { display: none; }
 #wpane .col { min-width: 0; }
 #wpane .col.left { flex: 1.35; }
 #wpane .col.right { flex: 1; min-width: 300px; }
@@ -124,3 +124,28 @@ main { display: flex; height: calc(100% - 46px); }
 #gzTip { position: absolute; pointer-events: none; background: #fff; border: 1px solid var(--line); border-radius: 6px; padding: 3px 7px; font-size: 11.5px; box-shadow: 0 2px 8px rgba(0,0,0,.08); display: none; white-space: nowrap; }
 @media (max-width: 900px) { #wpane { flex-direction: column; } }
 #c2d.hidden, #side2d.hidden { display: none; }
+
+#spane .col { min-width: 0; }
+#spane .col.left { flex: 1.35; }
+#spane .col.right { flex: 1; min-width: 300px; }
+#spane h4 { margin: 2px 0 6px; font-size: 12px; text-transform: uppercase; letter-spacing: .5px; color: var(--muted); }
+#spane table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; font-size: 12px; }
+#spane th { text-align: right; color: var(--muted); font-weight: 500; padding: 3px 4px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+#spane th:first-child, #spane td:first-child { text-align: left; }
+#spane td { padding: 2px 4px; text-align: right; border-bottom: 1px solid #f0ede7; white-space: nowrap; }
+#spane td.basis { color: var(--muted); font-size: 11px; text-align: left; white-space: normal; }
+#spane td input { width: 78px; text-align: right; padding: 1px 4px; font-size: 12px; }
+#spane td input.nm { width: 100%; min-width: 150px; text-align: left; }
+#spane tr.total td { font-weight: 650; border-top: 1px solid var(--line); border-bottom: 0; }
+#spane .x { border: 0; background: none; color: var(--muted); padding: 0 4px; }
+#spane .grid2 { display: grid; grid-template-columns: auto auto auto; gap: 3px 8px; align-items: center; font-size: 12px; margin-bottom: 10px; }
+#spane .grid2 input { width: 74px; text-align: right; padding: 1px 4px; font-size: 12px; }
+#spane .grid2 .hd { color: var(--muted); font-size: 11px; }
+#spane .stat { display: flex; justify-content: space-between; font-size: 12px; font-variant-numeric: tabular-nums; padding: 1px 0; }
+#spane .stat span:first-child { color: #444; }
+#spane .ok, #spane .bad { display: inline-flex; align-items: center; gap: 5px; font-weight: 600; }
+#spane .ok::before, #spane .bad::before { content: ""; width: 8px; height: 8px; border-radius: 50%; }
+#spane .ok { color: #1f6f43; } #spane .ok::before { background: #2f9e5b; }
+#spane .bad { color: #a3361c; } #spane .bad::before { background: #d9532c; }
+#spane td.sm { color: var(--muted); font-size: 11px; text-align: left; white-space: normal; }
+#spane select { font-size: 12px; padding: 1px 4px; }
